@@ -42,6 +42,22 @@ class QuestionItem(BaseModel):
         default_factory=list,
         description="List of option texts (without leading (a)/(b) labels, or with labels which will be normalized). Empty for NAT/SA.",
     )
+    pyq_similar: bool = Field(
+        default=False,
+        description="True if this question was inspired by a previous-year question (PYQ).",
+    )
+    source_pyq: str | None = Field(
+        default=None,
+        description="Source PYQ file/question reference when pyq_similar is True.",
+    )
+    source_refs: list[str] = Field(
+        default_factory=list,
+        description="Indexed syllabus source_file / week citations grounding this question.",
+    )
+    diagram_ground_truth: str | None = Field(
+        default=None,
+        description="Complete plain-text factual ground truth (nodes, edges, weights, gates, cells) matching diagram_markdown.",
+    )
 
     @field_validator("question_type", mode="before")
     @classmethod
@@ -360,12 +376,12 @@ class ValidatedProblemResult(BaseModel):
         description="Verified private edge/boundary/stress test cases (at least 5).",
     )
     execution_verified: bool = Field(
-        default=True,
-        description="True if verified via sandbox execution.",
+        default=False,
+        description="True only when verified via sandbox execution.",
     )
     sandbox_available: bool = Field(
-        default=True,
-        description="True if Docker sandbox was available during validation.",
+        default=False,
+        description="True only when Docker sandbox was available during validation.",
     )
     rewrite_attempts: int = Field(
         default=0,
@@ -375,6 +391,18 @@ class ValidatedProblemResult(BaseModel):
     execution_summary: str = Field(
         default="",
         description="Summary of test case execution results (pass/total, exit codes, timings).",
+    )
+    oracle_solution: str = Field(
+        default="",
+        description="Independent second/brute-force oracle solution used to differentially cross-check reference_solution.",
+    )
+    differential_verified: bool = Field(
+        default=False,
+        description="True only when oracle_solution independently agreed with reference_solution on every public and private test case.",
+    )
+    differential_summary: str = Field(
+        default="",
+        description="Summary of differential oracle and weak-test/mutation checks.",
     )
     package_files_written: list[str] = Field(
         default_factory=list,
@@ -390,8 +418,8 @@ class TestCaseValidationOutput(BaseModel):
     subject: str = Field(default="", description="Subject identifier.")
     language: str = Field(default="python", description="Programming language.")
     all_passed: bool = Field(
-        default=True,
-        description="True only if every problem's reference solution passed all public and private test cases.",
+        default=False,
+        description="True only if every problem's reference solution was executed and passed all public and private test cases.",
     )
     validated_problems: list[ValidatedProblemResult] = Field(
         default_factory=list,

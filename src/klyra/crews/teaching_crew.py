@@ -8,7 +8,11 @@ from crewai.agents.agent_builder.base_agent import BaseAgent
 from crewai.project import CrewBase, agent, crew, task
 
 from klyra.crews.base_task import KlyraTask
-from klyra.llm_config import default_embedder, default_llm
+from klyra.llm_config import (
+    default_embedder,
+    teaching_creator_llm,
+    verifier_llm,
+)
 from klyra.models.task_outputs import (
     RevisedTeachingMaterialOutput,
     TeachingAnswersOutput,
@@ -50,7 +54,7 @@ class TeachingMaterialCrew:
                 GenerateDiagramTool(),
                 GenerateGraphTool(),
             ],
-            llm=default_llm(),
+            llm=teaching_creator_llm(),
             verbose=True,
         )
 
@@ -63,7 +67,7 @@ class TeachingMaterialCrew:
                 SyllabusSearchTool(),
                 SearchImagesTool(),
             ],
-            llm=default_llm(),
+            llm=verifier_llm(),
             verbose=True,
         )
 
@@ -119,7 +123,7 @@ class TeachingRevisionCrew:
                 GenerateDiagramTool(),
                 GenerateGraphTool(),
             ],
-            llm=default_llm(),
+            llm=teaching_creator_llm(),
             verbose=True,
         )
 
@@ -132,7 +136,7 @@ class TeachingRevisionCrew:
                 SyllabusSearchTool(),
                 SearchImagesTool(),
             ],
-            llm=default_llm(),
+            llm=verifier_llm(),
             verbose=True,
         )
 

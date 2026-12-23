@@ -8,7 +8,12 @@ from crewai.agents.agent_builder.base_agent import BaseAgent
 from crewai.project import CrewBase, agent, crew, task
 
 from klyra.crews.base_task import KlyraTask
-from klyra.llm_config import default_embedder, default_llm
+from klyra.llm_config import (
+    creator_llm,
+    default_embedder,
+    reviewer_llm,
+    verifier_llm,
+)
 from klyra.models.task_outputs import (
     AnswerKeyOutput,
     DiscrepancyReportOutput,
@@ -16,7 +21,12 @@ from klyra.models.task_outputs import (
     QuestionPaperOutput,
     RevisedQuestionPaperOutput,
 )
-from klyra.tools.image_tools import SearchImagesTool
+from klyra.tools.code_execution_tool import RunCodeTool
+from klyra.tools.image_tools import (
+    GetDiagramGroundTruthTool,
+    InspectDiagramImageTool,
+    SearchImagesTool,
+)
 from klyra.tools.latex_diagram_tool import GenerateDiagramTool, GenerateGraphTool
 from klyra.tools.syllabus_tools import (
     FetchPyqChunksTool,
@@ -51,6 +61,15 @@ def _reviewer_tools() -> list:
         PyqSearchTool(),
         FetchPyqChunksTool(),
         SearchImagesTool(),
+        GetDiagramGroundTruthTool(),
+        InspectDiagramImageTool(),
+    ]
+
+
+def _solver_tools() -> list:
+    return [
+        *_reviewer_tools(),
+        RunCodeTool(),
     ]
 
 
@@ -69,7 +88,7 @@ class GenerationCrew:
         return Agent(
             config=self.agents_config["qp_creator"],  # type: ignore[index]
             tools=_creator_tools(),
-            llm=default_llm(),
+            llm=creator_llm(),
             verbose=True,
         )
 
@@ -78,7 +97,7 @@ class GenerationCrew:
         return Agent(
             config=self.agents_config["discrepancy_reviewer"],  # type: ignore[index]
             tools=_reviewer_tools(),
-            llm=default_llm(),
+            llm=reviewer_llm(),
             verbose=True,
         )
 
@@ -86,8 +105,8 @@ class GenerationCrew:
     def solver_verifier(self) -> Agent:
         return Agent(
             config=self.agents_config["solver_verifier"],  # type: ignore[index]
-            tools=_reviewer_tools(),
-            llm=default_llm(),
+            tools=_solver_tools(),
+            llm=verifier_llm(),
             verbose=True,
         )
 
@@ -160,7 +179,7 @@ class RevisionCrew:
         return Agent(
             config=self.agents_config["qp_reviser"],  # type: ignore[index]
             tools=_creator_tools(),
-            llm=default_llm(),
+            llm=creator_llm(),
             verbose=True,
         )
 
@@ -168,8 +187,8 @@ class RevisionCrew:
     def solver_verifier(self) -> Agent:
         return Agent(
             config=self.agents_config["solver_verifier"],  # type: ignore[index]
-            tools=_reviewer_tools(),
-            llm=default_llm(),
+            tools=_solver_tools(),
+            llm=verifier_llm(),
             verbose=True,
         )
 
@@ -178,7 +197,7 @@ class RevisionCrew:
         return Agent(
             config=self.agents_config["discrepancy_reviewer"],  # type: ignore[index]
             tools=_reviewer_tools(),
-            llm=default_llm(),
+            llm=reviewer_llm(),
             verbose=True,
         )
 

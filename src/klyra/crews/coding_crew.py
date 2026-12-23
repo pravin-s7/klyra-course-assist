@@ -8,7 +8,12 @@ from crewai.agents.agent_builder.base_agent import BaseAgent
 from crewai.project import CrewBase, agent, crew, task
 
 from klyra.crews.base_task import KlyraTask
-from klyra.llm_config import coding_llm, default_embedder
+from klyra.llm_config import (
+    coding_llm,
+    coding_reviewer_llm,
+    coding_verifier_llm,
+    default_embedder,
+)
 from klyra.models.task_outputs import (
     CodingDiscrepancyReportOutput,
     CodingFinalSummaryOutput,
@@ -17,8 +22,13 @@ from klyra.models.task_outputs import (
     TestCaseValidationOutput,
 )
 from klyra.tools.code_execution_tool import RunCodeTool
+from klyra.tools.coding_blind_tool import ReadBlindCodingInputsTool
 from klyra.tools.coding_source_tool import SearchCodingSourcesTool
-from klyra.tools.image_tools import SearchImagesTool
+from klyra.tools.image_tools import (
+    GetDiagramGroundTruthTool,
+    InspectDiagramImageTool,
+    SearchImagesTool,
+)
 from klyra.tools.latex_diagram_tool import GenerateDiagramTool, GenerateGraphTool
 from klyra.tools.leetcode_tool import SearchLeetCodeTool
 from klyra.tools.subject_fs_tool import WriteCodingPackageTool, WriteSubjectFileTool
@@ -53,11 +63,18 @@ def _coding_reviewer_tools() -> list:
         SearchLeetCodeTool(),
         PyqSearchTool(),
         SearchImagesTool(),
+        GetDiagramGroundTruthTool(),
+        InspectDiagramImageTool(),
     ]
 
 
 def _coding_validator_tools() -> list:
-    return [RunCodeTool(), WriteCodingPackageTool(), WriteSubjectFileTool()]
+    return [
+        ReadBlindCodingInputsTool(),
+        RunCodeTool(),
+        WriteCodingPackageTool(),
+        WriteSubjectFileTool(),
+    ]
 
 
 @CrewBase
@@ -85,7 +102,7 @@ class CodingProblemCrew:
         return Agent(
             config=self.agents_config["coding_discrepancy_reviewer"],  # type: ignore[index]
             tools=_coding_reviewer_tools(),
-            llm=coding_llm(),
+            llm=coding_reviewer_llm(),
             verbose=True,
         )
 
@@ -94,7 +111,7 @@ class CodingProblemCrew:
         return Agent(
             config=self.agents_config["test_case_validator"],  # type: ignore[index]
             tools=_coding_validator_tools(),
-            llm=coding_llm(),
+            llm=coding_verifier_llm(),
             verbose=True,
         )
 
@@ -120,9 +137,13 @@ class CodingProblemCrew:
 
     @task
     def validate_test_cases_task(self) -> Task:
+        # Blind validation: omit create_coding_problems_task from context so the
+        # creator's reference_solution and draft expected_stdout do not anchor the
+        # validator; it reads sanitized README.md + input.txt files via
+        # `read_blind_coding_inputs` instead.
         return KlyraTask(
             config=self.tasks_config["validate_test_cases_task"],  # type: ignore[index]
-            context=[self.create_coding_problems_task()],
+            context=[],
             async_execution=True,
             output_pydantic=TestCaseValidationOutput,
             guardrail=coding_test_cases_guardrail,
@@ -176,7 +197,7 @@ class CodingRevisionCrew:
         return Agent(
             config=self.agents_config["test_case_validator"],  # type: ignore[index]
             tools=_coding_validator_tools(),
-            llm=coding_llm(),
+            llm=coding_verifier_llm(),
             verbose=True,
         )
 
@@ -185,7 +206,7 @@ class CodingRevisionCrew:
         return Agent(
             config=self.agents_config["coding_discrepancy_reviewer"],  # type: ignore[index]
             tools=_coding_reviewer_tools(),
-            llm=coding_llm(),
+            llm=coding_reviewer_llm(),
             verbose=True,
         )
 

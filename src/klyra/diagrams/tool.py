@@ -88,16 +88,30 @@ class GenerateDiagramTool(BaseTool):
         current_body = _ldt._normalize_tikz_body(latex_body, subject=subject)
         png_bytes: bytes | None = None
 
+        import json
+        import logging
+        import os
+
+        logger = logging.getLogger(__name__)
+        allow_unverified = os.environ.get("KLYRA_ALLOW_UNVERIFIED_DIAGRAMS", "0").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        verified_ok = False
+        last_issues: list[str] = []
+
         for attempt in range(_ldt.MAX_DIAGRAM_RETRIES + 1):
             try:
                 png_bytes = _ldt.render_latex_to_png(current_body)
             except LatexNotAvailableError as exc:
                 return f"{exc} Write this question as text-only instead."
             except Exception as exc:  # noqa: BLE001
+                last_issues = [f"LaTeX compilation error: {exc}"]
                 if attempt < _ldt.MAX_DIAGRAM_RETRIES:
                     repaired = _ldt._regenerate_tikz_with_llm(
                         latex_body=current_body,
-                        issues=[f"LaTeX compilation error: {exc}"],
+                        issues=last_issues,
                         caption=caption,
                         ground_truth=ground_truth,
                         subject=subject,
@@ -128,7 +142,25 @@ class GenerateDiagramTool(BaseTool):
                 diagram_rules=diagram_rules,
             )
             all_issues = structural_issues + vis_issues
+            last_issues = all_issues
             if not all_issues and vis_passed:
+                verified_ok = True
+                break
+
+            only_unverified = (
+                bool(vis_issues)
+                and not structural_issues
+                and all(i.startswith("UNVERIFIED:") for i in vis_issues)
+            )
+            if only_unverified:
+                if allow_unverified:
+                    logger.warning(
+                        "Saving diagram '%s' without visual QA because KLYRA_ALLOW_UNVERIFIED_DIAGRAMS=1: %s",
+                        caption,
+                        "; ".join(vis_issues),
+                    )
+                    break
+                # Retrying TikZ code will not fix missing API keys / unavailable vision models.
                 break
 
             if attempt < _ldt.MAX_DIAGRAM_RETRIES:
@@ -150,12 +182,54 @@ class GenerateDiagramTool(BaseTool):
                     continue
             break
 
+        only_unverified_final = (
+            not verified_ok
+            and bool(last_issues)
+            and all(i.startswith("UNVERIFIED:") for i in last_issues)
+        )
+        if not verified_ok and not (allow_unverified and only_unverified_final):
+            issues_text = "\n".join(f"- {iss}" for iss in last_issues) or "- Unknown verification failure."
+            logger.warning(
+                "Diagram '%s' rejected after verification (verified_ok=%s): %s",
+                caption,
+                verified_ok,
+                "; ".join(last_issues),
+            )
+            return (
+                "Diagram failed quality verification and was NOT saved or embedded. "
+                "Fix the TikZ layout/notation and retry `generate_diagram`, or write this question as text-only:\n"
+                f"{issues_text}"
+            )
+
         assert png_bytes is not None
         out_dir = fs.assets_dir(subject) / "generated"
         out_dir.mkdir(parents=True, exist_ok=True)
         digest = hashlib.sha256(current_body.encode()).hexdigest()[:10]
         image_path = out_dir / f"{fs.slugify(caption)}-{digest}.png"
         image_path.write_bytes(png_bytes)
+
+        md_path = fs.markdown_image_path(subject, image_path)
+        meta_path = image_path.with_suffix(".meta.json")
+        try:
+            meta_path.write_text(
+                json.dumps(
+                    {
+                        "subject": subject,
+                        "week": week or 0,
+                        "caption": caption,
+                        "ground_truth": ground_truth,
+                        "diagram_style": skill.diagram_style,
+                        "digest": digest,
+                        "image_path": md_path,
+                        "verified": verified_ok,
+                        "unverified_notes": [] if verified_ok else last_issues,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            logger.warning("Failed to write diagram metadata sidecar %s: %s", meta_path, exc)
 
         try:
             vector_store.add_chunks(
@@ -172,15 +246,22 @@ class GenerateDiagramTool(BaseTool):
                             "source_file": "generated",
                             "page": 0,
                             "diagram_style": skill.diagram_style,
-                            "image_path": fs.markdown_image_path(subject, image_path),
+                            "verified": verified_ok,
+                            "digest": digest,
+                            "image_path": md_path,
                         },
                     }
                 ],
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(
+                "Failed to index generated diagram '%s' (digest=%s) in vector store: %s",
+                caption,
+                digest,
+                exc,
+            )
 
-        return f"![{caption}]({fs.markdown_image_path(subject, image_path)})"
+        return f"![{caption}]({md_path})"
 
 
 class GenerateGraphInput(BaseModel):

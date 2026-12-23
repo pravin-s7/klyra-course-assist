@@ -60,7 +60,9 @@ revise_coding_problems_task:
     The fully revised set of coding problems in the same markdown format as
     the original (numbered problems, concept/week/language/marks/
     pyq_similar/leetcode_similar tags, problem statement/explanation/hint/
-    sample test cases; a reference solution only if the original included one),
+    sample test cases, full public/private test cases, and a complete runnable
+    internal `reference_solution` for validation/packaging; hidden automatically
+    from student-facing files when `include_reference` is "no"),
     followed by a short changelog listing exactly which problems changed,
     whether each change came from a manual instruction or the automated
     review, and (for any test-case/solution fix) whether run_code confirmed

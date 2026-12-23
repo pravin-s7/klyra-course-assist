@@ -108,11 +108,93 @@ def _discover_disk_test_cases_for_problem(
     return best_pub, best_priv
 
 
+def _normalize_ws(text: str) -> str:
+    return "\n".join(line.rstrip() for line in (text or "").strip().splitlines())
+
+
+def _infer_oracle_language(oracle_code: str, fallback_lang: str) -> str:
+    """Detect when an independent oracle_solution was written in Python for a non-Python task."""
+    lang = (fallback_lang or "python").strip().lower()
+    if lang in ("python", "python-db"):
+        return lang
+    code = oracle_code or ""
+    looks_python = bool(
+        re.search(
+            r"^\s*(?:def\s+\w+\s*\(|import\s+\w+|from\s+\w+\s+import\b|sys\.stdin|input\s*\()",
+            code,
+            re.MULTILINE,
+        )
+    )
+    looks_other = bool(
+        re.search(
+            r"\b(?:public\s+class|#include\s*<|int\s+main\s*\(|BEGIN\s*\{|SELECT\s+)",
+            code,
+        )
+    )
+    if looks_python and not looks_other:
+        return "python"
+    return lang
+
+
+def validate_test_suite_strength(
+    public_tests: list[CodingTestCase],
+    private_tests: list[CodingTestCase],
+) -> list[str]:
+    """Deterministic weak-test / mutation-equivalence checks (no Docker required).
+
+    Catches suites that would let trivial constant-output or duplicate-input
+    solutions pass 100% of tests.
+    """
+    issues: list[str] = []
+    all_tests = [("public", tc) for tc in public_tests] + [
+        ("private", tc) for tc in private_tests
+    ]
+    if not all_tests:
+        return ["Test suite is empty."]
+
+    seen_inputs: dict[str, tuple[str, int, str]] = {}
+    unique_outputs: set[str] = set()
+    non_empty_outputs = 0
+
+    for vis, tc in all_tests:
+        norm_in = _normalize_ws(tc.stdin_input)
+        norm_out = _normalize_ws(tc.expected_stdout)
+        unique_outputs.add(norm_out)
+        if norm_out:
+            non_empty_outputs += 1
+        if norm_in in seen_inputs:
+            prev_vis, prev_idx, prev_out = seen_inputs[norm_in]
+            if prev_out != norm_out:
+                issues.append(
+                    f"Contradictory expected outputs for identical input across "
+                    f"[{prev_vis} #{prev_idx}] and [{vis} #{tc.index}]."
+                )
+            else:
+                issues.append(
+                    f"Duplicate test input found across [{prev_vis} #{prev_idx}] and [{vis} #{tc.index}]; "
+                    "replace duplicate with a distinct edge or boundary case."
+                )
+        else:
+            seen_inputs[norm_in] = (vis, tc.index, norm_out)
+
+    if non_empty_outputs == 0:
+        issues.append(
+            "Weak test suite: all test cases expect empty stdout (an empty/no-op mutant passes 100%)."
+        )
+    elif len(all_tests) >= 2 and len(unique_outputs) == 1:
+        issues.append(
+            "Weak test suite: all test cases share the exact same expected stdout "
+            "(a trivial constant-print mutant passes 100%). Add distinguishing cases."
+        )
+    return issues
+
+
 def _backfill_problem_tests_from_disk(
     prob: CodingProblemSpec, subject: str, pkg_name: str, total_problems: int
 ) -> None:
-    """Ensure `prob.sample_tests` has no private tests and backfill `prob.public_tests` /
-    `prob.private_tests` from on-disk `write_coding_package` files when available."""
+    """Ensure `prob.sample_tests` has no private tests and backfill missing
+    `prob.public_tests` / `prob.private_tests` from on-disk files only when empty
+    (never overwriting valid in-memory tests with stale longer disk files)."""
     if prob.sample_tests:
         leaked_priv = [tc for tc in prob.sample_tests if tc.visibility == "private"]
         if leaked_priv:
@@ -125,30 +207,23 @@ def _backfill_problem_tests_from_disk(
     disk_pub, disk_priv = _discover_disk_test_cases_for_problem(
         subject, pkg_name, prob.problem_number, total_problems
     )
-    if disk_pub:
-        if not prob.public_tests or (
-            sum(len(x.stdin_input) for x in disk_pub)
-            > sum(len(x.stdin_input) for x in prob.public_tests)
-        ):
+    if not prob.public_tests:
+        if disk_pub:
             prob.public_tests = disk_pub
-    elif not prob.public_tests and prob.sample_tests:
-        prob.public_tests = [
-            CodingTestCase(
-                index=idx,
-                visibility="public",
-                stdin_input=tc.stdin_input,
-                expected_stdout=tc.expected_stdout,
-                explanation=tc.explanation,
-            )
-            for idx, tc in enumerate(prob.sample_tests, start=1)
-        ]
+        elif prob.sample_tests:
+            prob.public_tests = [
+                CodingTestCase(
+                    index=idx,
+                    visibility="public",
+                    stdin_input=tc.stdin_input,
+                    expected_stdout=tc.expected_stdout,
+                    explanation=tc.explanation,
+                )
+                for idx, tc in enumerate(prob.sample_tests, start=1)
+            ]
 
-    if disk_priv:
-        if not prob.private_tests or (
-            sum(len(x.stdin_input) for x in disk_priv)
-            > sum(len(x.stdin_input) for x in prob.private_tests)
-        ):
-            prob.private_tests = disk_priv
+    if not prob.private_tests and disk_priv:
+        prob.private_tests = disk_priv
 
 
 def _sanitize_student_readme(readme_text: str) -> str:
@@ -304,6 +379,18 @@ def verify_and_sync_validated_problem(
             ):
                 tc.stdin_input = disk_priv[idx_p].stdin_input
 
+    strength_issues = validate_test_suite_strength(vp.public_tests, vp.private_tests)
+    if strength_issues:
+        vp.execution_verified = False
+        vp.differential_verified = False
+        vp.differential_summary = "FAILED weak-test checks: " + "; ".join(strength_issues)
+        return (
+            False,
+            f"Problem {vp.problem_number} ('{vp.title}') failed test-suite strength checks:\n- "
+            + "\n- ".join(strength_issues)
+            + "\n\nFix duplicate/contradictory/constant-output test cases and re-verify with `run_code`.",
+        )
+
     docker_available_fn, run_against_test_cases_fn = _get_sandbox_fns()
     sandbox_ok = docker_available_fn()
     vp.sandbox_available = sandbox_ok
@@ -340,6 +427,7 @@ def verify_and_sync_validated_problem(
             sandbox_ok = False
             vp.sandbox_available = False
             vp.execution_verified = False
+            vp.differential_verified = False
             vp.execution_summary = (
                 f"UNVERIFIED (Docker sandbox unavailable for `{lang}`: {exc}); "
                 f"{len(vp.public_tests)} public and {len(vp.private_tests)} private test cases recorded."
@@ -387,12 +475,87 @@ def verify_and_sync_validated_problem(
                 f"Verified {exec_result.passed_count}/{total_cases} test cases passed in `{lang}` sandbox "
                 f"({len(vp.public_tests)} public, {len(vp.private_tests)} private)."
             )
+
+            oracle_code = (vp.oracle_solution or "").strip()
+            if oracle_code:
+                norm_ref = re.sub(r"\s+", "", vp.reference_solution)
+                norm_oracle = re.sub(r"\s+", "", oracle_code)
+                if norm_ref == norm_oracle:
+                    vp.differential_verified = False
+                    vp.differential_summary = (
+                        "FAILED: `oracle_solution` is identical to `reference_solution` "
+                        "(must be an independent implementation)."
+                    )
+                    return (
+                        False,
+                        f"Problem {vp.problem_number} ('{vp.title}'): `oracle_solution` is identical to "
+                        "`reference_solution`. Provide a genuinely independent second/brute-force implementation.",
+                    )
+                oracle_lang = _infer_oracle_language(oracle_code, lang)
+                oracle_kwargs: dict[str, Any] = {
+                    "language": oracle_lang,
+                    "source_code": oracle_code,
+                    "test_cases": all_specs,
+                }
+                try:
+                    if "batch" in inspect.signature(run_against_test_cases_fn).parameters:
+                        oracle_kwargs["batch"] = True
+                except (ValueError, TypeError):
+                    pass
+                try:
+                    oracle_res = run_against_test_cases_fn(**oracle_kwargs)
+                except DockerNotAvailableError as exc:
+                    vp.differential_verified = False
+                    vp.differential_summary = (
+                        f"UNVERIFIED (Docker unavailable for oracle `{oracle_lang}`: {exc})"
+                    )
+                else:
+                    if not oracle_res.compiled or oracle_res.compile_error:
+                        vp.differential_verified = False
+                        vp.differential_summary = (
+                            f"Oracle failed to compile in `{oracle_lang}`: {oracle_res.compile_error}"
+                        )
+                        return (
+                            False,
+                            f"Problem {vp.problem_number} ('{vp.title}') `oracle_solution` FAILED compilation in `{oracle_lang}`:\n"
+                            f"```text\n{oracle_res.compile_error}\n```",
+                        )
+                    mismatches: list[str] = []
+                    for (visibility, idx, _tc), res in zip(test_labels, oracle_res.results):
+                        if not res.passed:
+                            mismatches.append(
+                                f"  - [{visibility.upper()} test #{idx}] oracle={res.stdout!r} "
+                                f"vs expected={res.expected!r} (exit={res.exit_code}, stderr={res.stderr!r})"
+                            )
+                    if mismatches:
+                        vp.differential_verified = False
+                        vp.differential_summary = (
+                            f"DISAGREEMENT: oracle differed on {len(mismatches)}/{total_cases} tests."
+                        )
+                        return (
+                            False,
+                            f"Problem {vp.problem_number} ('{vp.title}') DIFFERENTIAL CHECK FAILED: "
+                            f"`oracle_solution` (`{oracle_lang}`) disagreed with `reference_solution` on "
+                            f"{len(mismatches)}/{total_cases} test case(s):\n"
+                            + "\n".join(mismatches)
+                            + "\n\nInspect the problem statement for ambiguity or bugs in either implementation, fix, and re-verify both.",
+                        )
+                    vp.differential_verified = True
+                    vp.differential_summary = (
+                        f"Differential OK: independent `{oracle_lang}` oracle matched `reference_solution` "
+                        f"on {total_cases}/{total_cases} test cases."
+                    )
+            else:
+                vp.differential_verified = False
+                vp.differential_summary = "Not provided (single-solution execution verified only)."
     else:
         vp.execution_verified = False
+        vp.differential_verified = False
         vp.execution_summary = (
             f"UNVERIFIED (Docker sandbox unavailable for `{lang}`); "
             f"{len(vp.public_tests)} public and {len(vp.private_tests)} private test cases recorded."
         )
+        vp.differential_summary = "UNVERIFIED (Docker sandbox unavailable)."
 
     if sync_to_disk and package_name:
         readme_text = vp.readme_markdown.strip()

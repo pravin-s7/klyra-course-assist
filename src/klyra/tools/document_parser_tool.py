@@ -32,21 +32,173 @@ from klyra.tools.image_tools import save_and_index_images
 from klyra.utils import fs
 
 
-def _chunk_text(text: str, chunk_size: int = 1500, overlap: int = 150) -> list[str]:
-    text = text.strip()
+import logging
+import re
+
+_logger = logging.getLogger(__name__)
+_PAGE_TAG_RE = re.compile(r"^\[\[PAGE\s+(\d+)\]\]\s*$", re.IGNORECASE)
+_STRUCTURAL_SPLIT_RE = re.compile(
+    r"^(?=\[\[PAGE\s+\d+\]\]|#{1,4}\s+|(?:Question|Problem)\s+\d+\b|\[Slide\s+\d+\])",
+    re.IGNORECASE,
+)
+
+
+def _split_into_atomic_blocks(text: str) -> list[str]:
+    """Split text into structural blocks without slicing inside fenced code blocks or tables."""
+    lines = text.splitlines()
+    blocks: list[str] = []
+    buf: list[str] = []
+    in_fence = False
+
+    def _flush() -> None:
+        chunk = "\n".join(buf).strip()
+        if chunk:
+            blocks.append(chunk)
+        buf.clear()
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            if not in_fence and not buf:
+                buf.append(line)
+                in_fence = True
+            elif not in_fence:
+                buf.append(line)
+                in_fence = True
+            else:
+                buf.append(line)
+                in_fence = False
+                _flush()
+            continue
+
+        if in_fence:
+            buf.append(line)
+            continue
+
+        if _STRUCTURAL_SPLIT_RE.match(stripped) and buf:
+            _flush()
+            buf.append(line)
+            continue
+
+        if not stripped:
+            # Keep Markdown table rows contiguous unless separated by blank line
+            if buf:
+                _flush()
+            continue
+
+        buf.append(line)
+
+    _flush()
+    return blocks
+
+
+def _slice_oversized_block(block: str, chunk_size: int, overlap: int) -> list[str]:
+    if len(block) <= chunk_size:
+        return [block]
+    parts: list[str] = []
+    start = 0
+    step = max(1, chunk_size - overlap)
+    while start < len(block):
+        end = min(len(block), start + chunk_size)
+        if end < len(block):
+            # Prefer snapping backward to a newline or sentence boundary
+            newline_pos = block.rfind("\n", start + step // 2, end)
+            if newline_pos > start:
+                end = newline_pos
+        piece = block[start:end].strip()
+        if piece:
+            parts.append(piece)
+        if end >= len(block):
+            break
+        start = max(start + 1, end - overlap)
+    return parts
+
+
+def _chunk_text_with_meta(
+    text: str, chunk_size: int = 1500, overlap: int = 150
+) -> list[dict]:
+    """Structure-aware chunker preserving code blocks, tables, headings, questions,
+    and `[[PAGE N]]` boundaries, returning ``{"text", "page_start", "page_end"}``."""
+    text = (text or "").strip()
     if not text:
         return []
-    if len(text) <= chunk_size:
-        return [text]
-    chunks = []
-    start = 0
-    while start < len(text):
-        end = start + chunk_size
-        chunks.append(text[start:end])
-        if end >= len(text):
-            break
-        start = end - overlap
+
+    blocks = _split_into_atomic_blocks(text)
+    if not blocks:
+        return []
+
+    chunks: list[dict] = []
+    current_parts: list[str] = []
+    current_len = 0
+    active_page: int | None = None
+    chunk_page_start: int | None = None
+    chunk_page_end: int | None = None
+
+    def _flush_chunk() -> None:
+        nonlocal current_parts, current_len, chunk_page_start, chunk_page_end
+        if not current_parts:
+            return
+        body = "\n\n".join(current_parts).strip()
+        if active_page is not None and chunk_page_start is not None and "[[PAGE " not in body:
+            body = f"[[PAGE {chunk_page_start}]]\n{body}"
+        if body:
+            chunks.append(
+                {
+                    "text": body,
+                    "page_start": chunk_page_start,
+                    "page_end": chunk_page_end,
+                }
+            )
+        current_parts = []
+        current_len = 0
+        chunk_page_start = active_page
+        chunk_page_end = active_page
+
+    for block in blocks:
+        page_m = _PAGE_TAG_RE.match(block.splitlines()[0].strip())
+        starts_new_section = bool(_STRUCTURAL_SPLIT_RE.match(block.strip()))
+        if page_m:
+            new_page = int(page_m.group(1))
+            if current_parts:
+                _flush_chunk()
+            active_page = new_page
+            chunk_page_start = new_page
+            chunk_page_end = new_page
+        elif starts_new_section and current_len >= max(250, chunk_size // 2):
+            _flush_chunk()
+
+        # Keep an atomic code/table/question block intact up to 1.5x chunk_size
+        max_atomic = int(chunk_size * 1.5)
+        sub_blocks = (
+            [block]
+            if len(block) <= max_atomic
+            else _slice_oversized_block(block, chunk_size, overlap)
+        )
+
+        for sb in sub_blocks:
+            sb_len = len(sb)
+            if current_parts and current_len + sb_len + 2 > chunk_size:
+                prev_tail = current_parts[-1] if overlap > 0 and len(current_parts[-1]) <= overlap * 2 else ""
+                _flush_chunk()
+                if prev_tail and not starts_new_section and not prev_tail.lstrip().startswith("```"):
+                    current_parts.append(prev_tail)
+                    current_len = len(prev_tail)
+
+            if chunk_page_start is None and active_page is not None:
+                chunk_page_start = active_page
+            if active_page is not None:
+                chunk_page_end = active_page
+
+            current_parts.append(sb)
+            current_len += sb_len + 2
+
+    _flush_chunk()
     return chunks
+
+
+def _chunk_text(text: str, chunk_size: int = 1500, overlap: int = 150) -> list[str]:
+    """Backwards-compatible helper returning chunk strings from structure-aware chunking."""
+    return [c["text"] for c in _chunk_text_with_meta(text, chunk_size=chunk_size, overlap=overlap)]
 
 
 def _soffice_path() -> str | None:
@@ -78,7 +230,7 @@ def _fallback_office_text(path: Path) -> str:
         prs = Presentation(str(path))
         parts = []
         for i, slide in enumerate(prs.slides, start=1):
-            parts.append(f"[Slide {i}]")
+            parts.append(f"[[PAGE {i}]]\n[Slide {i}]")
             for shape in slide.shapes:
                 if shape.has_text_frame:
                     parts.append(shape.text_frame.text)
@@ -116,7 +268,7 @@ def parse_file_to_text(path: Path) -> tuple[str, bool, list[ExtractedImage]]:
                 fmt = (pil_img.format or "PNG").lower()
         except Exception:
             return "", True, []
-            
+
         ext = "jpg" if fmt in ("jpg", "jpeg") else "png"
         img_obj = ExtractedImage(page=1, data=img_bytes, ext=ext, width=width, height=height)
         try:
@@ -144,7 +296,10 @@ def parse_file_to_text(path: Path) -> tuple[str, bool, list[ExtractedImage]]:
             from pypdf import PdfReader
 
             reader = PdfReader(str(path))
-            text = "\n".join(page.extract_text() or "" for page in reader.pages)
+            text = "\n\n".join(
+                f"[[PAGE {idx}]]\n{(page.extract_text() or '').strip()}"
+                for idx, page in enumerate(reader.pages, start=1)
+            )
         else:
             text = _fallback_office_text(path)
         return text, True, images
@@ -173,12 +328,12 @@ class DocumentParserTool(BaseTool):
     args_schema: Type[BaseModel] = DocumentParserInput
 
     def _run(
-        self, 
-        subject: str, 
-        week: int | None = None, 
-        categories_filter: str | None = None, 
+        self,
+        subject: str,
+        week: int | None = None,
+        categories_filter: str | None = None,
         file_path: str | None = None,
-        force: bool = False
+        force: bool = False,
     ) -> str:
         try:
             manifest = fs.load_manifest(subject)
@@ -186,53 +341,81 @@ class DocumentParserTool(BaseTool):
             files = fs.discover_subject_files(
                 subject, week=week, categories=categories, file_path=file_path
             )
-    
+
             parsed, skipped, degraded, failed = [], [], [], []
             total_images = 0
-    
+
             for source in files:
                 key = str(source.path)
                 file_hash = source.sha256()
                 if not force and manifest.get(key, {}).get("hash") == file_hash:
                     skipped.append(key)
                     continue
-    
+
                 try:
                     text, was_degraded, images = parse_file_to_text(source.path)
                 except Exception as exc:  # noqa: BLE001 - surfaced in report, not raised
                     failed.append(f"{key}: {exc}")
                     continue
-    
+
                 if not text.strip():
                     failed.append(f"{key}: parsed to empty text")
                     continue
-    
+
+                chunk_items = _chunk_text_with_meta(text)
                 chunks = [
                     {
                         "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"{key}::{i}")),
-                        "text": chunk,
+                        "text": item["text"],
                         "metadata": {
                             "subject": source.subject,
                             "week": source.week or 0,
                             "category": source.category,
                             "source_file": key,
+                            "chunk_index": i,
+                            **(
+                                {"page_start": item["page_start"]}
+                                if item["page_start"] is not None
+                                else {}
+                            ),
+                            **(
+                                {"page_end": item["page_end"]}
+                                if item["page_end"] is not None
+                                else {}
+                            ),
                         },
                     }
-                    for i, chunk in enumerate(_chunk_text(text))
+                    for i, item in enumerate(chunk_items)
                 ]
-    
+
                 target_collection = (
                     vector_store.pyq_collection_name(subject)
                     if source.category == "pyq"
                     else vector_store.parsed_collection_name(subject)
                 )
+                # Remove stale trailing chunks from any prior version of this source_file
+                try:
+                    vector_store.delete_by_source_file(target_collection, key)
+                except Exception as exc:
+                    _logger.warning("Failed to purge stale chunks for %s: %s", key, exc)
                 vector_store.add_chunks(target_collection, chunks)
-    
-                if images and source.category != "pyq":
-                    total_images += save_and_index_images(
-                        subject=subject, source_file=key, week=source.week, images=images, parsed_text=text
-                    )
-    
+
+                if source.category != "pyq":
+                    try:
+                        vector_store.delete_by_source_file(
+                            vector_store.images_collection_name(subject), key
+                        )
+                    except Exception as exc:
+                        _logger.warning("Failed to purge stale image records for %s: %s", key, exc)
+                    if images:
+                        total_images += save_and_index_images(
+                            subject=subject,
+                            source_file=key,
+                            week=source.week,
+                            images=images,
+                            parsed_text=text,
+                        )
+
                 manifest[key] = {"hash": file_hash, "chunks": len(chunks)}
                 parsed.append(key)
                 if was_degraded:

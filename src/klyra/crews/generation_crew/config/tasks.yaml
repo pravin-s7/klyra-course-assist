@@ -71,11 +71,12 @@ create_qp_task:
     edges, overlapping labels, and course/PYQ notation consistency, and
     regenerates the diagram if any issue is found. Always pass a complete
     `ground_truth` (every node/edge or cell using the exact same symbols as the
-    question text) so the review/solve agents can verify the question, and place
-    the returned `![caption](...)` markdown link in the question's
-    `diagram_markdown` field. If generate_diagram is unavailable or fails to
-    compile, write the question as text-only rather than fabricating a diagram
-    reference.
+    question text) so the review/solve agents can verify the question, copy that
+    exact plain-text ground truth into the question's `diagram_ground_truth`
+    field, and place the returned `![caption](...)` markdown link in the
+    question's `diagram_markdown` field. If generate_diagram is unavailable or
+    fails verification/compilation, write the question as text-only rather than
+    fabricating a diagram reference.
 
     **STEP 4 — APPLIED/COMPUTATIONAL QUESTIONS & REALISTIC DATA:**
     For applied/computational concepts (e.g. algorithm tracing,
@@ -113,10 +114,12 @@ create_qp_task:
     If any required parameter above is missing or unclear, state exactly
     what's missing instead of guessing.
   expected_output: >
-    The full question paper in markdown (clean examination questions for students without embedded answers):
-    numbered questions, each tagged with type, concept, week, marks, and pyq_similar
-    (plus the source PYQ when true); MCQ/MSQ questions include lettered options; questions backed
-    by a diagram include the embedded markdown image (reused or generated).
+    Structured `QuestionPaperOutput` containing all {num_questions} numbered
+    questions (clean student-facing stems with no embedded answers). Populate
+    `question_type`, `topic`, `week`, `marks`, `pyq_similar`, `source_pyq`
+    (when `pyq_similar` is true), `source_refs` (syllabus/PYQ source citations),
+    and for any diagram-backed question both `diagram_markdown` and
+    `diagram_ground_truth`.
   agent: qp_creator
 
 discrepancy_review_task:
@@ -132,15 +135,16 @@ discrepancy_review_task:
     are grounded in the PYQ bank instead.
 
     **DIAGRAM VERIFICATION:**
-    For any question with an embedded diagram, you cannot see the rendered
-    image — call search_images with a query matching its caption/topic to
-    retrieve its full indexed ground truth (this works for both reused and
-    freshly-generated diagrams), and use that text to check the question is
-    actually answerable and unambiguous from the diagram; if search_images
-    returns nothing useful for a diagram-based question, flag that as a
-    discrepancy rather than assuming the diagram is fine. You do NOT have
-    diagram generation tools — if a diagram is wrong, flag it as a
-    discrepancy; do not attempt to fix or regenerate it.
+    For any question with an embedded diagram, inspect it deterministically:
+    1. Use the inline `[Diagram Ground Truth — Internal]` block when present, OR
+       call `get_diagram_ground_truth(subject, image_path)` using the exact path
+       from `diagram_markdown` (prefer this over fuzzy `search_images`).
+    2. Call `inspect_diagram_image(subject, image_path, question=...)` to verify
+       the actual rendered PNG pixels agree with the stem, options, and ground
+       truth (arrow direction, labels, weights, overlaps).
+    If neither ground truth nor pixel inspection confirms the diagram, flag it as
+    a discrepancy rather than assuming it is fine. You do NOT have diagram
+    generation tools — if a diagram is wrong, flag it; do not regenerate it.
 
     **PYQ-SIMILARITY CHECK:**
     For any question tagged pyq_similar, use search_pyq to check it's
@@ -169,21 +173,24 @@ solve_verify_task:
     refuse to solve because the syllabus index is empty if PYQs exist.
 
     **DIAGRAM-BASED QUESTIONS:**
-    For any question with an embedded diagram, you cannot see the rendered
-    image — call search_images with a query matching its caption/topic to
-    retrieve its full indexed ground truth (nodes/edges/cells) and solve
-    from that text, not from assumptions about what the image probably
-    shows; if search_images returns nothing useful, say the question can't
-    be independently verified rather than guessing. If a diagram is
-    incorrect or broken, flag it in your report — do not attempt to
-    regenerate it yourself (you do not have diagram generation tools).
+    For any question with an embedded diagram:
+    1. Use the inline `[Diagram Ground Truth — Internal]` block when present OR
+       call `get_diagram_ground_truth(subject, image_path)` with the exact path
+       from `diagram_markdown` (prefer this over fuzzy `search_images`).
+    2. Call `inspect_diagram_image(subject, image_path, question=...)` to verify
+       the rendered PNG pixels directly so your derivation matches what students
+       actually see (not only text metadata).
+    If the image contradicts the ground truth or stem, flag `ambiguity_flag`
+    explicitly rather than guessing.
 
-    **COMPUTATIONAL QUESTIONS:**
-    For computational/procedural questions (algorithm tracing, numerical
-    computations, derivations, etc.), actually perform the derivation step
-    by step (e.g. trace the loops, apply the algorithm step by step, show
-    the intermediate states) and show that work — a bare final answer is
-    not sufficient for these.
+    **COMPUTATIONAL QUESTIONS (USE `run_code`):**
+    For computational/procedural questions (algorithm tracing, graph algorithms,
+    PageRank, shortest paths, matrix/linear algebra, probability, regex,
+    SQL queries, code-output tracing), write a short verification script and
+    EXECUTE it via `run_code` (Python, SQL/SQLite, or PostgreSQL) to double-check
+    your exact numerical/final result before committing to `correct_answer`.
+    Always still show the clear human-readable step-by-step derivation.
+    (If Docker is reported unavailable, note that clearly and derive carefully.)
 
     If a question has more than one valid answer, or none, say so
     explicitly.

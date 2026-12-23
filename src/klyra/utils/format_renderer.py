@@ -72,7 +72,10 @@ def _resolve_skill(
 
 
 def _render_single_question(
-    q: QuestionItem, fmt: SubjectOutputFormats
+    q: QuestionItem,
+    fmt: SubjectOutputFormats,
+    *,
+    for_student_file: bool = False,
 ) -> str:
     q_code = q.question_code.strip() or (
         f"W{q.week:02d}-Q{q.question_number:02d}"
@@ -88,11 +91,27 @@ def _render_single_question(
     )
 
     lines: list[str] = [header, ""]
+    if not for_student_file:
+        meta_parts: list[str] = []
+        if q.topic.strip():
+            meta_parts.append(f"topic={q.topic.strip()}")
+        if q.week is not None:
+            meta_parts.append(f"week={q.week}")
+        if q.pyq_similar:
+            pyq_label = f"pyq_similar=true ({q.source_pyq.strip()})" if (q.source_pyq and q.source_pyq.strip()) else "pyq_similar=true"
+            meta_parts.append(pyq_label)
+        if q.source_refs:
+            meta_parts.append("sources=" + ", ".join(s.strip() for s in q.source_refs if s.strip()))
+        if meta_parts:
+            lines.append("<!-- " + " | ".join(meta_parts) + " -->")
     if q.comprehension_stem and q.comprehension_stem.strip():
         lines.append(q.comprehension_stem.strip())
         lines.append("")
     if q.diagram_markdown and q.diagram_markdown.strip():
         lines.append(q.diagram_markdown.strip())
+        lines.append("")
+    if not for_student_file and q.diagram_ground_truth and q.diagram_ground_truth.strip():
+        lines.append(f"> **[Diagram Ground Truth — Internal]:** {q.diagram_ground_truth.strip()}")
         lines.append("")
 
     lines.append(q.stem.strip())
@@ -108,7 +127,10 @@ def _render_single_question(
 
 
 def render_qp_markdown(
-    model: QuestionPaperOutput, skill: SubjectSkillConfig
+    model: QuestionPaperOutput,
+    skill: SubjectSkillConfig,
+    *,
+    for_student_file: bool = False,
 ) -> str:
     """Render `QuestionPaperOutput` or `RevisedQuestionPaperOutput` per subject `skill.md`."""
     fmt = skill.output_formats
@@ -161,11 +183,17 @@ def render_qp_markdown(
             sec_idx += 1
             lines.append(f"## Section {sec_letter} — {section_titles.get(qtype, qtype)}")
             lines.append("")
-            rendered_qs = [_render_single_question(q, fmt) for q in group]
+            rendered_qs = [
+                _render_single_question(q, fmt, for_student_file=for_student_file)
+                for q in group
+            ]
             lines.append(separator.join(rendered_qs))
             lines.append("")
     else:
-        rendered_qs = [_render_single_question(q, fmt) for q in model.questions]
+        rendered_qs = [
+            _render_single_question(q, fmt, for_student_file=for_student_file)
+            for q in model.questions
+        ]
         lines.append(separator.join(rendered_qs))
         lines.append("")
 
@@ -475,10 +503,13 @@ def render_test_validation_markdown(
         lines.append(
             f"- **Execution Verified:** `{'YES' if vp.execution_verified else 'NO'}` "
             f"(Sandbox Available: `{'YES' if vp.sandbox_available else 'NO'}`, "
+            f"Differential Verified: `{'YES' if vp.differential_verified else 'NO'}`, "
             f"Rewrite Attempts: `{vp.rewrite_attempts}`)"
         )
         if vp.execution_summary:
             lines.append(f"- **Execution Summary:** {vp.execution_summary}")
+        if vp.differential_summary:
+            lines.append(f"- **Differential Check:** {vp.differential_summary}")
         if vp.package_files_written:
             lines.append(
                 f"- **Package Files Written:** {', '.join(f'`{p}`' for p in vp.package_files_written)}"
@@ -734,7 +765,9 @@ def render_task_output_markdown(
     resolved_skill = _resolve_skill(model, skill, root=root)
 
     if isinstance(model, QuestionPaperOutput):
-        return render_qp_markdown(model, resolved_skill)
+        return render_qp_markdown(
+            model, resolved_skill, for_student_file=for_student_file
+        )
     if isinstance(model, DiscrepancyReportOutput):
         return render_discrepancy_markdown(model, resolved_skill)
     if isinstance(model, AnswerKeyOutput):

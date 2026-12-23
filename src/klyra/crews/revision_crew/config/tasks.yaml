@@ -76,13 +76,16 @@ solve_verify_revised_task:
     you used.
 
     **DIAGRAM-BASED QUESTIONS:**
-    For any question with an embedded diagram, call search_images with a query matching
-    its caption/topic to retrieve its full indexed ground truth (nodes/edges/cells) and solve
-    from that text. If a diagram is incorrect or broken, flag it in your report.
+    For any question with an embedded diagram, use the inline `[Diagram Ground Truth — Internal]`
+    block when present or call `get_diagram_ground_truth(subject, image_path)` with the exact path
+    from `diagram_markdown`, AND call `inspect_diagram_image(subject, image_path)` to verify the
+    rendered PNG pixels agree with the stem and ground truth. Flag any mismatch explicitly.
 
-    **COMPUTATIONAL QUESTIONS:**
-    For computational/procedural questions (algorithm tracing, numerical computations, derivations,
-    etc.), actually perform the derivation step by step and show that work.
+    **COMPUTATIONAL QUESTIONS (USE `run_code`):**
+    For computational/procedural questions (algorithm tracing, graph/matrix calculations, SQL,
+    numerical derivations, code tracing), execute a verification script using `run_code` (Python,
+    SQLite, or PostgreSQL) to confirm your exact final answer before writing it, and still show the
+    clear step-by-step derivation.
 
     If a revised question has more than one valid answer, or none, say so explicitly.
 

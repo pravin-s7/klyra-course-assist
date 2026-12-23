@@ -18,7 +18,9 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_CHAT_MODEL = "gemini-3.5-flash-lite"
+from klyra.llm_config import DEFAULT_CHAT_MODEL, resolve_model_name
+
+_DEFAULT_CHAT_MODEL = DEFAULT_CHAT_MODEL
 
 
 class ChatOrchestrator:
@@ -54,7 +56,11 @@ class ChatOrchestrator:
         # limited to these subjects (courses). user_id tags generated files.
         self._allowed_subjects = allowed_subjects
         self._user_id = user_id
-        self._model = os.environ.get("KLYRA_CHAT_MODEL") or os.environ.get("KLYRA_MODEL", _DEFAULT_CHAT_MODEL)
+        self._model = resolve_model_name(
+            "KLYRA_CHAT_MODEL",
+            "KLYRA_MODEL",
+            default=_DEFAULT_CHAT_MODEL,
+        )
         self._client = None
         self._chat = None
         self._executor = None

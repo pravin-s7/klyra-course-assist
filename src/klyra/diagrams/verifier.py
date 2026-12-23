@@ -289,19 +289,9 @@ def _extract_json_dict(raw_text: str) -> dict[str, Any] | None:
 
 
 def _vision_candidate_models() -> list[str]:
-    models: list[str] = []
-    for raw in (
-        os.environ.get("KLYRA_PARSER_MODEL"),
-        os.environ.get("KLYRA_MODEL"),
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-2.0-flash",
-    ):
-        if raw:
-            clean = raw.replace("gemini/", "").strip()
-            if clean and clean not in models:
-                models.append(clean)
-    return models
+    from klyra.llm_config import vision_candidate_models
+
+    return vision_candidate_models()
 
 
 def verify_diagram_png_visually(
@@ -314,15 +304,34 @@ def verify_diagram_png_visually(
 ) -> tuple[bool, list[str], str | None]:
     """Inspect the rendered PNG image with Gemini Multimodal Vision across ANY
     diagram type (graphs, procedure flowcharts, logic circuits, ER diagrams,
-    trees, B-trees, state machines) to detect visual defects."""
+    trees, B-trees, state machines) to detect visual defects.
+
+    Fails closed (returns ``passed=False`` with an ``UNVERIFIED:`` issue) when
+    verification cannot be performed or returns malformed JSON, instead of
+    silently approving uninspected diagrams.
+    """
+    import logging
+
+    logger = logging.getLogger(__name__)
     api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
     if not api_key:
-        return True, [], None
+        logger.warning(
+            "Diagram visual verification unavailable for '%s': missing GEMINI_API_KEY/GOOGLE_API_KEY.",
+            caption,
+        )
+        return (
+            False,
+            [
+                "UNVERIFIED: Visual diagram verification skipped because GEMINI_API_KEY/GOOGLE_API_KEY is not configured."
+            ],
+            None,
+        )
 
     try:
         from google import genai
         from google.genai import types
         from klyra.core.retry import call_with_retry, sdk_retry_options
+        from klyra.llm_config import resolve_thinking_budget
 
         client = genai.Client(
             api_key=api_key,
@@ -356,7 +365,16 @@ def verify_diagram_png_visually(
             "}"
         )
 
+        gen_config: dict[str, Any] = {
+            "response_mime_type": "application/json",
+            "temperature": 0.0,
+        }
+        thinking_budget = resolve_thinking_budget("KLYRA_VERIFIER_THINKING_BUDGET")
+        if thinking_budget is not None:
+            gen_config["thinking_config"] = {"thinking_budget": thinking_budget}
+
         resp = None
+        last_exc: Exception | None = None
         for model_name in _vision_candidate_models():
             try:
                 resp = call_with_retry(
@@ -366,32 +384,64 @@ def verify_diagram_png_visually(
                             types.Part.from_bytes(data=png_bytes, mime_type="image/png"),
                             types.Part.from_text(text=prompt),
                         ],
-                        config={"response_mime_type": "application/json"},
+                        config=gen_config,
                     ),
                     max_retries=2,
                 )
                 break
             except Exception as exc:
+                last_exc = exc
                 msg = str(exc).lower()
                 if "not found" in msg or "404" in msg or "not supported" in msg:
                     continue
                 raise
 
         if resp is None:
-            return True, [], None
+            detail = f" ({last_exc})" if last_exc else ""
+            logger.warning(
+                "Diagram visual verification unavailable for '%s': no candidate vision model succeeded%s.",
+                caption,
+                detail,
+            )
+            return (
+                False,
+                [f"UNVERIFIED: No candidate vision model succeeded during diagram QA{detail}."],
+                None,
+            )
 
         data = _extract_json_dict(resp.text or "")
-        if not data:
-            return True, [], None
+        if not data or not isinstance(data.get("passed"), bool):
+            logger.warning(
+                "Diagram visual verification returned malformed JSON for '%s'.",
+                caption,
+            )
+            return (
+                False,
+                [
+                    "UNVERIFIED: Vision verifier returned malformed JSON without a boolean 'passed' field."
+                ],
+                None,
+            )
 
-        passed = bool(data.get("passed", True))
+        passed = data["passed"]
         raw_issues = data.get("issues") or []
         issues = [str(x).strip() for x in raw_issues if str(x).strip()]
         if issues and passed:
             passed = False
+        if not passed and not issues:
+            issues = ["Visual verifier marked the diagram as failed without providing details."]
         return passed, issues, None
-    except Exception:
-        return True, [], None
+    except Exception as exc:
+        logger.warning(
+            "Diagram visual verification failed for '%s': %s",
+            caption,
+            exc,
+        )
+        return (
+            False,
+            [f"UNVERIFIED: Visual diagram verification errored ({exc})."],
+            None,
+        )
 
 
 def _regenerate_tikz_with_llm(
@@ -405,8 +455,12 @@ def _regenerate_tikz_with_llm(
 ) -> str | None:
     """Ask Gemini (with the defective PNG attached when available) to rewrite
     broken or visually defective TikZ code."""
+    import logging
+
+    logger = logging.getLogger(__name__)
     api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
     if not api_key:
+        logger.warning("Skipping TikZ auto-repair for '%s': missing API key.", caption)
         return None
 
     try:
@@ -443,7 +497,11 @@ def _regenerate_tikz_with_llm(
 
         for model_name in _vision_candidate_models():
             try:
-                resp = client.models.generate_content(model=model_name, contents=contents)
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config={"temperature": 0.1},
+                )
                 fixed = _strip_code_fences(resp.text or "")
                 if fixed:
                     return fixed
@@ -453,6 +511,8 @@ def _regenerate_tikz_with_llm(
                     continue
                 raise
         return None
-    except Exception:
+    except Exception as exc:
+        logger.warning("TikZ auto-repair failed for '%s': %s", caption, exc)
         return None
+
 

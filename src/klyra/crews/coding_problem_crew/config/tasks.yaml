@@ -79,10 +79,15 @@ create_coding_problems_task:
     layout, and course notation consistency and self-regenerates if any visual
     defect is detected.
 
-    **STEP 5 — REFERENCE SOLUTION:**
-    A reference solution is NOT required in the student-facing file.
-    Include a draft solution (marked NOT student-facing) only if
-    include_reference is "yes". You do not have a code execution tool.
+    **STEP 5 — INTERNAL REFERENCE SOLUTION (ALWAYS REQUIRED):**
+    You MUST always write a complete, runnable internal `reference_solution`
+    for every problem so `coding_problems_guardrail` and the grading package
+    can persist and validate it (you do not have a code execution tool, so the
+    validator will execute it next). The `include_reference` flag
+    (`{include_reference}`) controls **ONLY** whether the solution is rendered
+    into the student-facing `README.md` / `problems.md` — Klyra automatically
+    hides it from student files when `include_reference` is `"no"`. Never
+    leave the structured `reference_solution` field empty.
 
     **STEP 6 — FILE PACKAGING:**
     ALWAYS call write_coding_package for this subject="{subject}" and
@@ -98,8 +103,9 @@ create_coding_problems_task:
     do NOT pass `problem_subdir` (leave it `None`) so all files live directly
     in `docs/{subject}/generated/coding/{name}/`. ONLY pass `problem_subdir`
     (e.g. `problem-1`, `problem-2`) when `num_questions > 1`.
-    Always pass your reference solution to write_coding_package via
-    the `reference_solution` parameter so it is saved in the same directory.
+    Always pass your internal `reference_solution` to write_coding_package via
+    the `reference_solution` parameter so it is saved as `solution.<ext>` in
+    the same directory (never put it inside `README.md`).
     Do not use write_subject_file for the solution. Also populate `public_tests`
     and `private_tests` in your structured output with the exact `stdin_input`
     and `expected_stdout` written to disk (while keeping `sample_tests` strictly
@@ -115,12 +121,12 @@ create_coding_problems_task:
     {subject_skill_rules}
     {subject_coding_format}
   expected_output: >
-    For each problem, in markdown: MUST START with a YAML frontmatter block containing tags
-    (concept, week, language, marks, pyq_similar, leetcode_similar); a numbered heading;
-    the problem statement using standard LeetCode headers (e.g., "### Constraints", "### Example 1");
-    an explanation section if included; a hint section if included; then, clearly marked as
-    NOT for the student-facing file, the full draft public+private test case sets for the
-    validator to check; and a draft reference solution ONLY if include_reference was "yes".
+    Structured `CodingProblemSetOutput` with all {num_questions} problem(s):
+    clear problem statement, I/O format, constraints, 1-2 `sample_tests`,
+    exact `public_tests` ({public_test_count}) and `private_tests`
+    ({private_test_count}), and a complete runnable internal
+    `reference_solution` per problem (hidden automatically from student-facing
+    files when `include_reference` is "no").
   agent: coding_problem_creator
 
 coding_discrepancy_review_task:
@@ -164,28 +170,35 @@ coding_discrepancy_review_task:
 
 validate_test_cases_task:
   description: >
-    Independently validate the test cases for ALL {num_questions} coding
-    problem(s) above, subject "{subject}", language {language}
+    Independently validate ALL {num_questions} coding problem(s) in BLIND mode
+    for subject "{subject}", package "{name}", language {language}
     (total number of problems = {num_questions}).
 
+    **STEP 0 — BLIND INPUT LOADING:**
+    Call `read_blind_coding_inputs(subject="{subject}", name="{name}")` FIRST.
+    This gives you ONLY the sanitized `README.md` problem statement(s) and
+    `input.txt` files (creator solutions and draft `output.txt` values are
+    intentionally withheld so you never anchor on creator mistakes).
+
     **FOR EVERY PROBLEM (1 through {num_questions}):**
-    1. Read the problem statement fresh and write your OWN reference
-       solution in {language} (the creator may not have included one —
-       that is intentional when include_reference is "no"; do not treat a
-       missing creator solution as an error).
-    2. Call run_code with your solution against the creator's draft test
-       cases (both public and private).
-    3. If any test case fails against your independently-correct solution,
-       that test case (or the problem statement itself) has a real error —
-       decide which, fix it (rewrite the bad test case's expected output,
-       or the ambiguous statement detail causing the mismatch), and re-run
-       run_code until every test case actually passes against your solution.
-    4. Also check the test cases actually distinguish a correct solution
-       from a plausible incorrect one (e.g. an off-by-one, or a boundary
-       condition) — if a problem's test cases would all pass a subtly wrong
-       solution, add a test case that catches it, and validate that too.
-    5. Never report a test case or solution as correct without run_code
-       actually confirming it passed.
+    1. Read the problem statement fresh and write your OWN `reference_solution`
+       in `{language}`.
+    2. Write an INDEPENDENT second `oracle_solution` (e.g., a straightforward
+       brute-force or differently structured implementation in `{language}` or
+       Python) to differentially cross-check `reference_solution`!
+    3. Call `run_code` with your `reference_solution` on all public and private
+       inputs to derive exact expected outputs. Call `run_code` again with your
+       `oracle_solution` using those exact expected outputs — if the two
+       implementations disagree on ANY case, inspect the statement for
+       ambiguity/bugs and fix until both independently agree 100%.
+    4. Check the test suite distinguishes correct solutions from plausible wrong
+       ones (no duplicate inputs, not all identical expected outputs, includes
+       boundary/edge/off-by-one cases). Add distinguishing cases if needed and
+       verify them with both solutions via `run_code`.
+    5. Never report a test case or solution as correct without `run_code`
+       actually confirming it passed. Populate `oracle_solution` in your
+       structured `ValidatedProblemResult` output so the guardrail executes the
+       differential check deterministically too.
 
     **LANGUAGE-SPECIFIC RULES:**
     - SQL/PostgreSQL/python-db: If there is an existing database schema

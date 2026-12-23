@@ -384,7 +384,7 @@ def coding_test_cases_guardrail(task_output: TaskOutput) -> tuple[bool, Any]:
             model.all_passed = False
             return False, detail
 
-    model.all_passed = True
+    model.all_passed = all(vp.execution_verified for vp in model.validated_problems)
     return _finalize_guardrail_output(task_output, model, skill)
 
 

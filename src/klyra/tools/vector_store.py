@@ -675,6 +675,141 @@ def _format_searchable_text(doc: str, meta: dict[str, Any]) -> str:
     return doc
 
 
+def _scroll_all_records(
+    client: Any,
+    collection_name: str,
+    *,
+    query_filter: Any = None,
+    max_docs: int | None = None,
+    batch_size: int = 500,
+) -> list[Any]:
+    """Paginate through Qdrant `scroll` so BM25 and pagination see beyond 200 records."""
+    if max_docs is None:
+        try:
+            max_docs = max(1, int(os.environ.get("KLYRA_BM25_MAX_DOCS", "5000")))
+        except ValueError:
+            max_docs = 5000
+    all_records: list[Any] = []
+    page_offset: Any = None
+    while len(all_records) < max_docs:
+        page_limit = min(batch_size, max_docs - len(all_records))
+        kwargs: dict[str, Any] = {
+            "collection_name": collection_name,
+            "scroll_filter": query_filter,
+            "limit": page_limit,
+            "with_payload": True,
+        }
+        if page_offset is not None:
+            kwargs["offset"] = page_offset
+        batch, next_offset = client.scroll(**kwargs)
+        if not batch:
+            break
+        all_records.extend(batch)
+        if next_offset is None or next_offset == page_offset:
+            break
+        page_offset = next_offset
+    return all_records
+
+
+def _lexical_rerank_score(query_text: str, doc_text: str, base_rrf: float) -> float:
+    """Compute a deterministic lexical cross-score combining phrase match, token coverage,
+    and technical identifier match with the base RRF score."""
+    q_low = (query_text or "").strip().lower()
+    d_low = (doc_text or "").strip().lower()
+    if not q_low or not d_low:
+        return base_rrf
+
+    q_tokens = _tokenize_for_bm25(q_low)
+    if not q_tokens:
+        return base_rrf
+    unique_q = set(q_tokens)
+    d_tokens = set(_tokenize_for_bm25(d_low))
+    coverage = len(unique_q & d_tokens) / max(1, len(unique_q))
+
+    phrase_bonus = 0.25 if (len(q_low) >= 4 and q_low in d_low) else 0.0
+    bigram_hits = 0
+    bigram_total = max(0, len(q_tokens) - 1)
+    for i in range(bigram_total):
+        if f"{q_tokens[i]} {q_tokens[i + 1]}" in d_low:
+            bigram_hits += 1
+    bigram_bonus = 0.15 * (bigram_hits / bigram_total) if bigram_total > 0 else 0.0
+    return base_rrf + 0.02 * coverage + 0.02 * phrase_bonus + 0.02 * bigram_bonus
+
+
+def rerank_candidates(
+    query_text: str,
+    ranked_ids: list[str],
+    candidates: dict[str, dict[str, Any]],
+    fused_scores: dict[str, float],
+    *,
+    mode: str | None = None,
+    top_n: int = 10,
+) -> tuple[list[str], dict[str, float]]:
+    """Optionally rerank top RRF candidates using ``'lexical'``, ``'gemini'``, or ``'none'``."""
+    resolved_mode = (mode if mode is not None else os.environ.get("KLYRA_RERANKER", "none")).strip().lower()
+    if resolved_mode in ("", "none", "off", "false", "0") or not ranked_ids:
+        return ranked_ids, {}
+
+    head = ranked_ids[: max(top_n, 1)]
+    tail = ranked_ids[max(top_n, 1) :]
+
+    if resolved_mode == "lexical":
+        rerank_scores = {
+            cid: _lexical_rerank_score(
+                query_text,
+                _format_searchable_text(candidates[cid]["text"], candidates[cid]["metadata"]),
+                fused_scores.get(cid, 0.0),
+            )
+            for cid in head
+        }
+        reordered = sorted(head, key=lambda cid: rerank_scores[cid], reverse=True)
+        return reordered + tail, rerank_scores
+
+    if resolved_mode == "gemini":
+        api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
+        if not api_key:
+            return ranked_ids, {}
+        try:
+            import json as _json
+
+            from google import genai
+            from klyra.core.retry import sdk_retry_options
+            from klyra.llm_config import DEFAULT_PARSER_MODEL, resolve_model_name
+
+            model = resolve_model_name("KLYRA_PARSER_MODEL", "KLYRA_MODEL", default=DEFAULT_PARSER_MODEL)
+            client = genai.Client(api_key=api_key, http_options=sdk_retry_options(retry_attempts=2))
+            items_block = "\n".join(
+                f"[{i}] {candidates[cid]['text'][:400].replace(chr(10), ' ')}"
+                for i, cid in enumerate(head)
+            )
+            prompt = (
+                "Score each passage's relevance to the query from 0.0 (irrelevant) to 1.0 (exact match).\n"
+                f"Query: {query_text}\n\nPassages:\n{items_block}\n\n"
+                'Respond ONLY with JSON: {"scores": [s0, s1, ...]} matching the passage indices.'
+            )
+            resp = client.models.generate_content(
+                model=model,
+                contents=prompt,
+                config={"response_mime_type": "application/json", "temperature": 0.0},
+            )
+            data = _json.loads((resp.text or "").strip())
+            scores_list = data.get("scores") or []
+            if isinstance(scores_list, list) and len(scores_list) == len(head):
+                rerank_scores = {
+                    cid: float(scores_list[i]) for i, cid in enumerate(head)
+                }
+                reordered = sorted(
+                    head,
+                    key=lambda cid: (rerank_scores[cid], fused_scores.get(cid, 0.0)),
+                    reverse=True,
+                )
+                return reordered + tail, rerank_scores
+        except Exception:
+            pass
+
+    return ranked_ids, {}
+
+
 def query(
     collection_name: str,
     query_text: str,
@@ -683,10 +818,13 @@ def query(
     *,
     hybrid: bool = True,
     rrf_k: int = 60,
+    min_similarity: float | None = None,
+    reranker: str | None = None,
+    bm25_max_docs: int | None = None,
 ) -> list[dict]:
     """Query `collection_name` using hybrid search (dense cosine vector similarity
-    fused with sparse BM25 lexical ranking via Reciprocal Rank Fusion) and
-    strict cross-course subject isolation."""
+    fused with full-corpus paginated sparse BM25 via Reciprocal Rank Fusion),
+    optional reranking, relevance thresholding, and strict subject isolation."""
     client = get_client()
     if not client.collection_exists(collection_name):
         return []
@@ -694,7 +832,17 @@ def query(
     inferred_subject = extract_subject_from_collection(collection_name)
     emb_fn = get_embedding_function()
     query_emb = call_with_retry(lambda: emb_fn([query_text]))[0]
-    get_or_create_collection(collection_name, vector_size=len(query_emb))
+
+    existing_size = _collection_vector_size(client, collection_name)
+    if existing_size is not None and existing_size != len(query_emb):
+        get_or_create_collection(collection_name, vector_size=len(query_emb))
+
+    if min_similarity is None:
+        raw_min = (os.environ.get("KLYRA_MIN_SIMILARITY") or "").strip()
+        try:
+            min_similarity = float(raw_min) if raw_min else 0.0
+        except ValueError:
+            min_similarity = 0.0
 
     query_filter = _build_filter(where)
     dense_limit = max(n_results * 4, 20) if hybrid else n_results
@@ -729,26 +877,35 @@ def query(
         dense_ranked_ids.append(doc_id)
 
     if not hybrid:
+        filtered = [
+            item
+            for item in candidates.values()
+            if min_similarity <= 0.0 or item["dense_score"] >= min_similarity
+        ]
         return [
             {
                 "id": item["id"],
                 "text": item["text"],
                 "metadata": item["metadata"],
+                "similarity_score": round(item["dense_score"], 6),
+                "bm25_score": 0.0,
+                "rrf_score": 0.0,
+                "rerank_score": None,
                 "distance": item["dense_score"],
             }
-            for item in list(candidates.values())[:n_results]
+            for item in filtered[:n_results]
         ]
 
-    # Gather additional lexical candidates from the collection so exact technical terms
-    # (e.g. `BCNF`, `strtok`, `chmod 4755`) that rank outside dense top-K are still retrieved
+    # Paginate across the filtered collection so exact technical terms beyond the
+    # first 200 documents (e.g. `BCNF`, `strtok`, `chmod 4755`) are still retrieved.
     try:
-        scroll_records, _ = client.scroll(
-            collection_name=collection_name,
-            scroll_filter=query_filter,
-            limit=max(n_results * 10, 200),
-            with_payload=True,
+        scroll_records = _scroll_all_records(
+            client,
+            collection_name,
+            query_filter=query_filter,
+            max_docs=bm25_max_docs,
         )
-        for rec in scroll_records or []:
+        for rec in scroll_records:
             raw_payload = rec.payload.copy() if rec.payload else {}
             if not _is_subject_compatible(raw_payload, inferred_subject):
                 continue
@@ -793,12 +950,22 @@ def query(
         rrf_k=rrf_k,
     )
 
-    # Include any candidate that had 0 BM25 score and wasn't in dense_ranked_ids
     for cid in candidate_ids:
         fused_scores.setdefault(cid, 0.0)
 
+    # Filter out pure dense noise below min_similarity while preserving exact BM25 hits
+    eligible_ids = [
+        cid
+        for cid in candidate_ids
+        if sparse_scores.get(cid, 0.0) > 0.0
+        or min_similarity <= 0.0
+        or candidates[cid]["dense_score"] >= min_similarity
+    ]
+    if not eligible_ids:
+        return []
+
     ranked_ids = sorted(
-        candidate_ids,
+        eligible_ids,
         key=lambda cid: (
             fused_scores.get(cid, 0.0),
             sparse_scores.get(cid, 0.0),
@@ -807,17 +974,32 @@ def query(
         reverse=True,
     )
 
+    ranked_ids, rerank_scores = rerank_candidates(
+        query_text,
+        ranked_ids,
+        candidates,
+        fused_scores,
+        mode=reranker,
+        top_n=max(n_results * 3, 15),
+    )
+
     matches: list[dict[str, Any]] = []
     for cid in ranked_ids[:n_results]:
         item = candidates[cid]
+        sim_val = item["dense_score"]
+        rrf_val = fused_scores.get(cid, 0.0)
         matches.append(
             {
                 "id": item["id"],
                 "text": item["text"],
                 "metadata": item["metadata"],
-                "distance": item["dense_score"] or fused_scores.get(cid, 0.0),
-                "rrf_score": round(fused_scores.get(cid, 0.0), 6),
+                "similarity_score": round(sim_val, 6),
+                "distance": sim_val or rrf_val,
+                "rrf_score": round(rrf_val, 6),
                 "bm25_score": round(sparse_scores.get(cid, 0.0), 4),
+                "rerank_score": (
+                    round(rerank_scores[cid], 6) if cid in rerank_scores else None
+                ),
             }
         )
     return matches
@@ -835,19 +1017,34 @@ def delete_by_source_file(collection_name: str, source_file: str) -> None:
     )
 
 
-def get_by_metadata(collection_name: str, where: dict | None = None, limit: int = 20) -> list[dict]:
+def count_by_metadata(collection_name: str, where: dict | None = None) -> int:
+    """Return total matching record count for pagination."""
+    client = get_client()
+    if not client.collection_exists(collection_name):
+        return 0
+    inferred_subject = extract_subject_from_collection(collection_name)
+    query_filter = _build_filter(where)
+    records = _scroll_all_records(client, collection_name, query_filter=query_filter)
+    return sum(1 for r in records if _is_subject_compatible(r.payload, inferred_subject))
+
+
+def get_by_metadata(
+    collection_name: str,
+    where: dict | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> list[dict]:
     client = get_client()
     if not client.collection_exists(collection_name):
         return []
 
     inferred_subject = extract_subject_from_collection(collection_name)
     query_filter = _build_filter(where)
-
-    records, _ = client.scroll(
-        collection_name=collection_name,
-        scroll_filter=query_filter,
-        limit=limit,
-        with_payload=True,
+    records = _scroll_all_records(
+        client,
+        collection_name,
+        query_filter=query_filter,
+        max_docs=max(offset + limit, 5000),
     )
 
     docs = []
@@ -856,8 +1053,18 @@ def get_by_metadata(collection_name: str, where: dict | None = None, limit: int 
         if not _is_subject_compatible(meta, inferred_subject):
             continue
         doc = meta.pop("_document", "")
-        docs.append({"text": doc, "metadata": meta})
-    return docs
+        docs.append({"id": str(getattr(r, "id", "")), "text": doc, "metadata": meta})
+
+    docs.sort(
+        key=lambda d: (
+            str(d["metadata"].get("source_file") or ""),
+            int(d["metadata"].get("chunk_index", 0) or 0),
+            str(d.get("id") or ""),
+        )
+    )
+    start = max(0, int(offset))
+    end = start + max(0, int(limit))
+    return [{"text": d["text"], "metadata": d["metadata"]} for d in docs[start:end]]
 
 
 def list_distinct_metadata_values(collection_name: str, field: str, where: dict | None = None) -> list[str]:

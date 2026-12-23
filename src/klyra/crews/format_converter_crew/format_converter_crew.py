@@ -11,7 +11,7 @@ from crewai.agents.agent_builder.base_agent import BaseAgent
 from crewai.project import CrewBase, agent, crew, task
 
 from klyra.crews.base_task import KlyraTask
-from klyra.llm_config import default_llm, default_embedder
+from klyra.llm_config import default_embedder, formatter_llm
 from klyra.models.task_outputs import ConversionReportOutput
 from klyra.tools.format_conversion import (
     ConvertLatexToMarkdownTool,
@@ -46,7 +46,7 @@ class FormatConverterCrew:
                 ReplaceInGeneratedFileTool(),
                 FormatLatexAsExamTool(),
             ],
-            llm=default_llm(),
+            llm=formatter_llm(),
             verbose=True,
         )
 

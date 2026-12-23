@@ -316,6 +316,101 @@ def verify_on_disk_coding_package(
     return True, f"All {len(problem_dirs)} problem package(s) under '{pkg_root}' verified and passed all test cases."
 
 
+def _count_coding_issues(diag_text: str) -> int:
+    """Count issue lines in a coding verification diagnostic report."""
+    lines = [ln.strip() for ln in (diag_text or "").splitlines() if ln.strip()]
+    bullet_count = sum(1 for ln in lines if ln.startswith("- "))
+    if bullet_count > 0:
+        return bullet_count
+    return len(lines) if lines else 1
+
+
+def _write_coding_quality_report(
+    *,
+    coding_dir: Path,
+    subject: str,
+    slug: str,
+    language: str,
+    ready: bool,
+    sandbox_available: bool,
+    diagnostics: str,
+    attempts_used: int,
+    rolled_back_attempts: list[int],
+    escalations: list[int],
+) -> None:
+    import json
+
+    differential_verified = False
+    execution_verified = False
+    for candidate in (f"{slug}-testcases-revised.json", f"{slug}-testcases.json"):
+        sidecar = coding_dir / candidate
+        if sidecar.exists():
+            try:
+                data = json.loads(sidecar.read_text(encoding="utf-8"))
+                vps = data.get("validated_problems") or []
+                if vps:
+                    execution_verified = all(bool(v.get("execution_verified")) for v in vps)
+                    differential_verified = all(bool(v.get("differential_verified")) for v in vps)
+            except Exception:
+                pass
+            break
+
+    report_path = coding_dir / f"{slug}-quality-report.json"
+    report_path.write_text(
+        json.dumps(
+            {
+                "subject": subject,
+                "package_name": slug,
+                "language": language,
+                "ready": ready,
+                "sandbox_available": sandbox_available,
+                "execution_verified": execution_verified,
+                "differential_verified": differential_verified,
+                "needs_human_review": (not ready) or (not execution_verified),
+                "issues_remaining": 0 if ready else _count_coding_issues(diagnostics),
+                "attempts_used": attempts_used,
+                "rolled_back_attempts": rolled_back_attempts,
+                "escalation_levels_used": escalations,
+                "diagnostics": diagnostics,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _snapshot_coding_state(coding_dir: Path, slug: str, pkg_root: Path, snap_dir: Path) -> None:
+    import shutil
+
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    for base in ("problems", "testcases", "coding-discrepancy-report", "final-summary"):
+        for ext in (".md", ".json"):
+            src = coding_dir / f"{slug}-{base}{ext}"
+            if src.exists():
+                shutil.copy2(src, snap_dir / src.name)
+    if pkg_root.exists():
+        shutil.copytree(pkg_root, snap_dir / "_pkg", dirs_exist_ok=True)
+
+
+def _restore_coding_state(coding_dir: Path, slug: str, pkg_root: Path, snap_dir: Path) -> None:
+    import shutil
+
+    for base in ("problems", "testcases", "coding-discrepancy-report", "final-summary"):
+        for ext in (".md", ".json"):
+            snap = snap_dir / f"{slug}-{base}{ext}"
+            dst = coding_dir / f"{slug}-{base}{ext}"
+            if snap.exists():
+                shutil.copy2(snap, dst)
+            rev = coding_dir / f"{slug}-{base}-revised{ext}"
+            if rev.exists():
+                rev.unlink(missing_ok=True)
+    snap_pkg = snap_dir / "_pkg"
+    if snap_pkg.exists():
+        if pkg_root.exists():
+            shutil.rmtree(pkg_root, ignore_errors=True)
+        shutil.copytree(snap_pkg, pkg_root, dirs_exist_ok=True)
+
+
 def run_coding_generation(
     subject: str,
     name: str,
@@ -345,6 +440,7 @@ def run_coding_generation(
     from klyra.crews.base_task import set_active_crew_inputs
     from klyra.crews.coding_problem_crew.coding_problem_crew import CodingProblemCrew
     from klyra.services.skill_service import build_skill_prompt_inputs, load_subject_skill
+    from klyra.tools.code_execution_tool import docker_available
     from klyra.utils import fs
 
     fs.check_subject_exists(subject)
@@ -380,28 +476,58 @@ def run_coding_generation(
     set_active_crew_inputs(inputs)
     result = CodingProblemCrew().crew().kickoff(inputs=inputs)
 
-    # Post-crew deterministic verification & automatic rewrite-and-rerun loop
+    # Post-crew deterministic verification, escalating auto-repair & rollback loop
     pkg_root = fs.coding_package_dir(subject, name)
     sidecar = coding_dir / f"{slug}-testcases.json"
+    sandbox_ok = docker_available()
+    ok = False
+    diag = "No coding package or testcases sidecar produced."
+    attempts_used = 0
+    rolled_back: list[int] = []
+    escalations: list[int] = []
+
     if pkg_root.exists() or sidecar.exists():
         ok, diag = verify_on_disk_coding_package(subject, name, resolved_lang)
-        attempt = 0
-        while not ok and attempt < max_rewrite_attempts:
-            attempt += 1
+        # Do not waste LLM retries trying to fix a missing Docker daemon
+        if not ok and not sandbox_ok and "Docker sandbox unavailable" in diag:
+            max_rewrite_attempts = 0
+        while not ok and attempts_used < max_rewrite_attempts:
+            attempts_used += 1
+            escalations.append(attempts_used)
             rewrite_notes = (
-                f"AUTOMATED TEST EXECUTION VERIFICATION FAILED (Attempt {attempt}/{max_rewrite_attempts}).\n"
-                f"You MUST rewrite the broken reference solution or fix the incorrect test case outputs, "
-                f"execute every test case with RunCodeTool until 100% pass, and rewrite the coding package:\n{diag}"
+                f"AUTOMATED TEST EXECUTION / STRENGTH / DIFFERENTIAL VERIFICATION FAILED "
+                f"(Attempt {attempts_used}/{max_rewrite_attempts}, Escalation Level {attempts_used}).\n"
+                f"Patch ONLY the failing problem(s) and preserve passing problem(s). Rewrite the broken "
+                f"reference/oracle solution or test case outputs, verify 100% pass rate with `run_code`, "
+                f"and rewrite the coding package:\n{diag}"
             )
-            result = run_coding_revision(
+            rev_res = run_coding_revision(
                 subject=subject,
                 name=name,
                 language=resolved_lang,
                 notes=rewrite_notes,
                 max_rewrite_attempts=0,
+                is_auto_repair=True,
+                escalation_level=attempts_used,
             )
+            if isinstance(rev_res, dict) and rev_res.get("rolled_back"):
+                rolled_back.append(attempts_used)
+            else:
+                result = rev_res
             ok, diag = verify_on_disk_coding_package(subject, name, resolved_lang)
 
+    _write_coding_quality_report(
+        coding_dir=coding_dir,
+        subject=subject,
+        slug=slug,
+        language=resolved_lang,
+        ready=ok,
+        sandbox_available=sandbox_ok,
+        diagnostics=diag,
+        attempts_used=attempts_used,
+        rolled_back_attempts=rolled_back,
+        escalations=escalations,
+    )
     return result
 
 
@@ -411,12 +537,21 @@ def run_coding_revision(
     language: str,
     notes: str | None = None,
     max_rewrite_attempts: int = 1,
+    *,
+    is_auto_repair: bool = False,
+    escalation_level: int = 0,
 ) -> Any:
+    import logging
+    import shutil
+    import tempfile
+
     from klyra.crews.base_task import set_active_crew_inputs
     from klyra.crews.coding_revision_crew.coding_revision_crew import CodingRevisionCrew
+    from klyra.llm_config import llm_escalation_context
     from klyra.services.skill_service import build_skill_prompt_inputs, load_subject_skill
     from klyra.utils import fs
 
+    logger = logging.getLogger(__name__)
     fs.check_subject_exists(subject)
 
     skill = load_subject_skill(subject)
@@ -449,6 +584,13 @@ def run_coding_revision(
                 pass
 
     pkg_root = fs.coding_package_dir(subject, name)
+    before_ok, before_diag = (
+        verify_on_disk_coding_package(subject, name, resolved_lang)
+        if pkg_root.exists() or (coding_dir / f"{slug}-testcases.json").exists()
+        else (False, "")
+    )
+    before_issues = 0 if before_ok else (_count_coding_issues(before_diag) if before_diag else 0)
+
     testcases_md = _read("testcases")
     if pkg_root.exists():
         all_disk_cases: list[dict[str, str]] = []
@@ -488,14 +630,37 @@ def run_coding_revision(
         **build_skill_prompt_inputs(subject),
     }
 
-    import shutil
+    with tempfile.TemporaryDirectory(prefix="klyra-coding-snap-") as snap_tmp:
+        snap_dir = Path(snap_tmp)
+        if is_auto_repair:
+            _snapshot_coding_state(coding_dir, slug, pkg_root, snap_dir)
 
-    set_active_crew_inputs(inputs)
-    with fs.crewai_storage_context(f".memories/{subject}/{slug}"):
-        result = CodingRevisionCrew().crew().kickoff(inputs=inputs)
+        set_active_crew_inputs(inputs)
+        with fs.crewai_storage_context(f".memories/{subject}/{slug}"):
+            with llm_escalation_context(escalation_level):
+                result = CodingRevisionCrew().crew().kickoff(inputs=inputs)
+
+        if is_auto_repair:
+            after_ok, after_diag = verify_on_disk_coding_package(subject, name, resolved_lang)
+            after_issues = 0 if after_ok else _count_coding_issues(after_diag)
+            if not after_ok and (before_ok or (before_issues > 0 and after_issues >= before_issues)):
+                logger.warning(
+                    "Rolling back coding auto-repair for %s/%s (issues %d -> %d; escalation=%d).",
+                    subject,
+                    slug,
+                    before_issues,
+                    after_issues,
+                    escalation_level,
+                )
+                _restore_coding_state(coding_dir, slug, pkg_root, snap_dir)
+                return {
+                    "rolled_back": True,
+                    "before_issues": before_issues,
+                    "after_issues": after_issues,
+                    "diagnostics": after_diag,
+                }
 
     # Synchronize revised companion files (.md and .json) to the active canonical files
-    # so that problems, testcases, discrepancy-report, and final-summary are updated.
     for base, revised in [
         ("problems", "problems-revised"),
         ("testcases", "testcases-revised"),
@@ -516,17 +681,23 @@ def run_coding_revision(
         while not ok and attempt < max_rewrite_attempts:
             attempt += 1
             rewrite_notes = (
-                f"AUTOMATED TEST EXECUTION VERIFICATION FAILED AFTER REVISION (Attempt {attempt}/{max_rewrite_attempts}).\n"
-                f"Rewrite the reference solution or fix the test cases and re-verify with RunCodeTool:\n{diag}"
+                f"AUTOMATED TEST EXECUTION VERIFICATION FAILED AFTER REVISION "
+                f"(Attempt {attempt}/{max_rewrite_attempts}, Escalation Level {attempt}).\n"
+                f"Rewrite the reference/oracle solution or fix the test cases and re-verify with `run_code`:\n{diag}"
             )
-            result = run_coding_revision(
+            rev_res = run_coding_revision(
                 subject=subject,
                 name=name,
                 language=resolved_lang,
                 notes=rewrite_notes,
                 max_rewrite_attempts=0,
+                is_auto_repair=True,
+                escalation_level=attempt,
             )
+            if not (isinstance(rev_res, dict) and rev_res.get("rolled_back")):
+                result = rev_res
             ok, diag = verify_on_disk_coding_package(subject, name, resolved_lang)
 
     return result
+
 

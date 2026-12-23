@@ -31,8 +31,10 @@ def _ipv4_only_getaddrinfo(*args, **kwargs):
     return [r for r in responses if r[0] == socket.AF_INET] or responses
 socket.getaddrinfo = _ipv4_only_getaddrinfo
 
+from klyra.llm_config import DEFAULT_VOICE_MODEL
+
 # Defaults (overridable via env vars)
-_DEFAULT_MODEL = "gemini-3.1-flash-live-preview"
+_DEFAULT_MODEL = DEFAULT_VOICE_MODEL
 _DEFAULT_VOICE = "Puck"
 _RECONNECT_DELAY_SECONDS = 2
 _MAX_RECONNECT_ATTEMPTS = 5

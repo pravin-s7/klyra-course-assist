@@ -143,30 +143,64 @@ class ListSourceFilesTool(BaseTool):
 
 class FetchParsedChunksInput(BaseModel):
     subject: str
-    week: int | None = Field(default=None, description="1-12, or omit for 'additional' content")
-    limit: int = Field(default=20, description="Max chunks to return")
+    week: int | None = Field(
+        default=None,
+        description="1-12, or omit to fetch non-week content (additional + transcript)",
+    )
+    category: str | None = Field(
+        default=None,
+        description="Optional category filter: 'week', 'transcript', or 'additional'",
+    )
+    limit: int = Field(default=40, ge=1, le=200, description="Max chunks to return per page")
+    offset: int = Field(default=0, ge=0, description="Chunk offset for pagination")
 
 
 class FetchParsedChunksTool(BaseTool):
     name: str = "fetch_parsed_chunks"
     description: str = (
         "Fetch normalized text chunks already parsed for a subject, filtered "
-        "by week (1-12) or 'additional' content when week is omitted, so you "
-        "can extract concepts from them."
+        "by week (1-12), category ('week', 'transcript', 'additional'), or both. "
+        "Supports offset-based pagination and reports total remaining chunks so "
+        "large weeks/transcripts are never silently truncated."
     )
     args_schema: Type[BaseModel] = FetchParsedChunksInput
 
-    def _run(self, subject: str, week: int | None = None, limit: int = 20) -> str:
-        where = {"week": week} if week is not None else {"category": "additional"}
-        matches = vector_store.get_by_metadata(
-            vector_store.parsed_collection_name(subject), where=where, limit=limit
-        )
+    def _run(
+        self,
+        subject: str,
+        week: int | None = None,
+        category: str | None = None,
+        limit: int = 40,
+        offset: int = 0,
+    ) -> str:
+        col = vector_store.parsed_collection_name(subject)
+        if category and week is not None:
+            where: dict | None = {"$and": [{"week": week}, {"category": category}]}
+        elif category:
+            where = {"category": category}
+        elif week is not None:
+            where = {"week": week}
+        else:
+            # Cover both additional materials and lecture transcripts when week is omitted
+            where = {"category": ["additional", "transcript"]}
+
+        total = vector_store.count_by_metadata(col, where=where)
+        matches = vector_store.get_by_metadata(col, where=where, limit=limit, offset=offset)
         if not matches:
-            scope = f"week {week}" if week is not None else "additional"
+            scope = f"week {week}" if week is not None else (category or "additional/transcript")
             return f"No parsed content found for {scope} (run parse_subject_documents first if unexpected)."
-        return "\n---\n".join(
-            f"[source_file: {m['metadata'].get('source_file')}]\n{m['text']}" for m in matches
+
+        body = "\n---\n".join(
+            f"[source_file: {m['metadata'].get('source_file')} | category: {m['metadata'].get('category', 'week')} | chunk: {m['metadata'].get('chunk_index', '?')}]\n{m['text']}"
+            for m in matches
         )
+        shown_end = offset + len(matches)
+        if shown_end < total:
+            body += (
+                f"\n\n[PAGINATION: Showing chunks {offset + 1}-{shown_end} of {total}. "
+                f"Call fetch_parsed_chunks again with offset={shown_end} to read remaining chunks.]"
+            )
+        return body
 
 
 class ReportSyllabusGapsInput(BaseModel):
@@ -297,7 +331,7 @@ class SyllabusSearchTool(BaseTool):
             if matches:
                 return "\n".join(
                     f"- week {m['metadata'].get('week')}: {_truncate(m['text'], 500)} "
-                    f"(source: {m['metadata'].get('source_file')}, distance={m['distance']:.3f})"
+                    f"(source: {m['metadata'].get('source_file')}, {_format_hit_scores(m)})"
                     for m in matches
                 )
 
@@ -309,7 +343,7 @@ class SyllabusSearchTool(BaseTool):
             if pyq_matches:
                 return "\n".join(
                     f"- week pyq: {_truncate(m['text'], 500)} "
-                    f"(source: {m['metadata'].get('source_file')}, distance={m['distance']:.3f})"
+                    f"(source: {m['metadata'].get('source_file')}, {_format_hit_scores(m)})"
                     for m in pyq_matches
                 )
         except Exception:
@@ -450,7 +484,7 @@ class PyqSearchTool(BaseTool):
                 if matches:
                     return "\n".join(
                         f"- {_truncate(m['text'], 300)} (source: {m['metadata'].get('source_file')}, "
-                        f"distance={m['distance']:.3f})"
+                        f"{_format_hit_scores(m)})"
                         for m in matches
                     )
         except Exception:
@@ -487,3 +521,16 @@ def _truncate(text: str, max_chars: int) -> str:
     if len(text) <= max_chars:
         return text
     return text[:max_chars].rstrip() + "…"
+
+
+def _format_hit_scores(match: dict) -> str:
+    sim = match.get("similarity_score", match.get("distance", 0.0))
+    parts = [f"similarity={float(sim):.3f}"]
+    bm25 = match.get("bm25_score")
+    if bm25 is not None and float(bm25) > 0.0:
+        parts.append(f"bm25={float(bm25):.2f}")
+    rerank = match.get("rerank_score")
+    if rerank is not None:
+        parts.append(f"rerank={float(rerank):.3f}")
+    return ", ".join(parts)
+

@@ -5,9 +5,11 @@ coding_problem_creator:
     Write coding problems for {subject} in {language} that match the
     requested difficulty, week scope, concepts, and PYQ/LeetCode flags.
     Prefer real coding-problem files (labs/assignments) when they exist;
-    do not require a syllabus index. Each problem has a clear statement,
-    sample tests, and a draft public/private test-case set. A full
-    reference solution is optional (only when the requester asked for one).
+    do not require a syllabus index. Each problem has a clear statement, sample tests, a full draft
+    public/private test-case set, and an internal runnable `reference_solution`
+    (required for automated packaging and sandbox validation). The
+    `include_reference` flag controls ONLY whether that reference solution is
+    displayed in student-facing files—never leave `reference_solution` empty.
     All output must be in English unless the requester explicitly specifies
     otherwise.
   backstory: >

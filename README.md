@@ -391,7 +391,13 @@ docs/<subject>/
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `GEMINI_API_KEY` | *(Required)* | Google Gemini API key for LLM, Vision, Live API, and Embeddings |
-| `KLYRA_MODEL` | `gemini/gemini-3-flash-preview` | Primary LiteLLM model identifier used by CrewAI agents |
+| `KLYRA_MODEL` | `gemini/gemini-3.5-flash-lite` | Primary default LiteLLM model identifier used by CrewAI agents (`klyra/llm_config.py`) |
+| `KLYRA_VERIFIER_MODEL` | *(Falls back to `KLYRA_MODEL`)* | Optional stronger reasoning model for solving, test validation, and sign-off (defaults to `temperature=0.0`) |
+| `KLYRA_REVIEWER_MODEL` | *(Falls back to `KLYRA_VERIFIER_MODEL` → `KLYRA_MODEL`)* | Optional model for discrepancy/ambiguity review (defaults to `temperature=0.1`) |
+| `KLYRA_CREATOR_MODEL` | *(Falls back to `KLYRA_MODEL`)* | Optional model for QP generation/revision (defaults to `temperature=0.35`) |
+| `KLYRA_CODING_LLM_MODEL` | *(Falls back to `KLYRA_CREATOR_MODEL` → `KLYRA_MODEL`)* | Optional model for coding problem generation/revision (`KLYRA_CODING_VERIFIER_MODEL` overrides validator) |
+| `KLYRA_VISION_MODEL` | *(Falls back to parser/verifier/default chain)* | Optional Gemini Vision model for diagram QA and auto-repair |
+| `KLYRA_ALLOW_UNVERIFIED_DIAGRAMS` | `0` | Set to `1` only to save diagrams when visual verification is unavailable offline |
 | `KLYRA_CHAT_MODEL` | `gemini-3.5-flash-lite` | Model used by `ChatOrchestrator` in web & terminal chat |
 | `KLYRA_VOICE_MODEL` | `gemini-3.1-flash-live-preview` | Gemini Live model for real-time voice sessions |
 | `KLYRA_VOICE_NAME` | `Puck` | Voice persona (`Puck`, `Charon`, `Kore`, `Fenrir`, `Aoede`, `Leda`, `Orus`, `Zephyr`) |

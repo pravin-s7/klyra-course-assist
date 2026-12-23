@@ -34,6 +34,14 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from klyra.llm_config import (
+    DEFAULT_CHAT_MODEL,
+    DEFAULT_EMBEDDING_MODEL,
+    DEFAULT_MODEL,
+    DEFAULT_VOICE_MODEL,
+    resolve_model_name,
+)
+
 from klyra.auth.dependencies import get_current_user, require_admin
 from klyra.storage import repo
 from klyra.storage.models import UserRecord
@@ -238,10 +246,10 @@ def admin_stats(user: UserRecord = Depends(get_current_user)):
     has_gemini_key = bool(
         (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
     )
-    active_model = (
-        os.environ.get("KLYRA_CHAT_MODEL")
-        or os.environ.get("KLYRA_MODEL")
-        or "gemini-3.5-flash-lite"
+    active_model = resolve_model_name(
+        "KLYRA_CHAT_MODEL",
+        "KLYRA_MODEL",
+        default=DEFAULT_CHAT_MODEL,
     )
 
     return {
@@ -585,16 +593,36 @@ def admin_config(user: UserRecord = Depends(get_current_user)):
         },
         "llm": {
             "gemini_api_key": os.environ.get("GEMINI_API_KEY", ""),
-            "model": os.environ.get("KLYRA_MODEL")
-            or os.environ.get("KLYRA_LLM_MODEL", "gemini/gemini-3.1-flash-lite"),
-            "chat_model": os.environ.get("KLYRA_CHAT_MODEL", "gemini-3.5-flash-lite"),
-            "voice_model": os.environ.get(
-                "KLYRA_VOICE_MODEL", "gemini-3.1-flash-live-preview"
+            "model": resolve_model_name(
+                "KLYRA_MODEL",
+                "KLYRA_LLM_MODEL",
+                default=DEFAULT_MODEL,
+                with_provider_prefix=True,
             ),
+            "chat_model": resolve_model_name(
+                "KLYRA_CHAT_MODEL",
+                "KLYRA_MODEL",
+                default=DEFAULT_CHAT_MODEL,
+            ),
+            "verifier_model": resolve_model_name(
+                "KLYRA_VERIFIER_MODEL",
+                "KLYRA_MODEL",
+                "KLYRA_LLM_MODEL",
+                default=DEFAULT_MODEL,
+                with_provider_prefix=True,
+            ),
+            "coding_model": resolve_model_name(
+                "KLYRA_CODING_LLM_MODEL",
+                "KLYRA_MODEL",
+                "KLYRA_LLM_MODEL",
+                default=DEFAULT_MODEL,
+                with_provider_prefix=True,
+            ),
+            "voice_model": os.environ.get("KLYRA_VOICE_MODEL", DEFAULT_VOICE_MODEL),
             "voice_name": os.environ.get("KLYRA_VOICE_NAME", "Puck"),
             "embedding_provider": os.environ.get("EMBEDDING_PROVIDER", "google"),
             "embedding_model": os.environ.get(
-                "GOOGLE_EMBEDDING_MODEL", "models/gemini-embedding-2-preview"
+                "GOOGLE_EMBEDDING_MODEL", f"models/{DEFAULT_EMBEDDING_MODEL}"
             ),
         },
         "infra": {

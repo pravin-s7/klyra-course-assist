@@ -120,10 +120,6 @@ def _parse_qp_from_markdown(
         if not stem:
             continue
 
-        if q_type in {"MCQ", "MSQ"} and len(options) < 2:
-            # Infer NAT/SA if no options were present
-            q_type = "NAT"
-
         questions.append(
             QuestionItem(
                 question_number=q_num,
@@ -151,6 +147,38 @@ def _parse_qp_from_markdown(
     )
 
 
+_NEGATED_ISSUE_RE = re.compile(
+    r"\b(?:no|zero|0|without(?:\s+any)?|none)\s+(?:discrepanc(?:y|ies)|issues?|errors?|revision(?:s)?\s+needed|fixes?\s+needed)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_REVISION_RE = re.compile(
+    r"\b(?:NEEDS[_\s]+REVISION|NEEDS[_\s]+FIXES?|NOT\s+READY|REJECT(?:ED)?|UNSOLVABLE|OUT[-\s]OF[-\s]SYLLABUS|AMBIGUOUS|FAIL(?:ED)?|DISCREPANCY)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_PASS_RE = re.compile(
+    r"\b(?:APPROVED|READY\s+TO\s+USE|NO\s+ISSUES\s+FOUND|NO\s+DISCREPANCIES(?:\s+FOUND)?|OVERALL\s+(?:STATUS|VERDICT)\s*[:\-]?\s*`?(?:PASS|OK|APPROVED)`?|(?<!not\s)PASS)\b",
+    re.IGNORECASE,
+)
+
+
+def _infer_review_status(raw_text: str) -> str | None:
+    """Return ``'NEEDS_REVISION'``, ``'PASS'``, or ``None`` if ambiguous."""
+    cleaned = _NEGATED_ISSUE_RE.sub("", raw_text or "")
+    if _EXPLICIT_REVISION_RE.search(cleaned):
+        return "NEEDS_REVISION"
+    if _EXPLICIT_PASS_RE.search(raw_text or ""):
+        return "PASS"
+    return None
+
+
+def _infer_final_verdict(raw_text: str) -> str | None:
+    """Return ``'NEEDS_REVISION'``, ``'APPROVED'``, or ``None`` if ambiguous."""
+    status = _infer_review_status(raw_text)
+    if status == "PASS":
+        return "APPROVED"
+    return status
+
+
 def _parse_answer_key_from_markdown(
     raw: str, subject: str
 ) -> AnswerKeyOutput | None:
@@ -171,7 +199,7 @@ def _parse_answer_key_from_markdown(
             block,
             re.IGNORECASE,
         )
-        correct_ans = ans_m.group(1).strip() if ans_m else "See derivation below"
+        correct_ans = ans_m.group(1).strip() if ans_m else ""
         solutions.append(
             WorkedSolution(
                 question_number=q_num,
@@ -226,11 +254,12 @@ def extract_structured_model(
         if parsed_ak is not None:
             return parsed_ak, None  # type: ignore[return-value]
     elif model_cls is DiscrepancyReportOutput:
-        status = (
-            "NEEDS_REVISION"
-            if "DISCREPANCY" in raw_text.upper() or "NEEDS_REVISION" in raw_text.upper()
-            else "PASS"
-        )
+        status = _infer_review_status(raw_text)
+        if status is None:
+            return (
+                None,
+                "Could not determine review status (`PASS` or `NEEDS_REVISION`) from unstructured output; return valid JSON matching `DiscrepancyReportOutput`.",
+            )
         return (
             DiscrepancyReportOutput(
                 subject=subj,
@@ -240,25 +269,27 @@ def extract_structured_model(
             None,
         )  # type: ignore[return-value]
     elif model_cls is FinalReviewSummaryOutput:
-        verdict = (
-            "NEEDS_REVISION"
-            if "NEEDS_REVISION" in raw_text.upper() or "NEEDS REVISION" in raw_text.upper()
-            else "APPROVED"
-        )
+        verdict = _infer_final_verdict(raw_text)
+        if verdict is None:
+            return (
+                None,
+                "Could not determine final verdict (`APPROVED` or `NEEDS_REVISION`) from unstructured output; return valid JSON matching `FinalReviewSummaryOutput`.",
+            )
         return (
             FinalReviewSummaryOutput(
                 subject=subj,
                 overall_verdict=verdict,  # type: ignore[arg-type]
-                consolidated_action_items=[raw_text],
+                consolidated_action_items=[raw_text] if verdict == "NEEDS_REVISION" else [],
             ),
             None,
         )  # type: ignore[return-value]
     elif model_cls is CodingDiscrepancyReportOutput:
-        status = (
-            "NEEDS_REVISION"
-            if "DISCREPANCY" in raw_text.upper() or "NEEDS_REVISION" in raw_text.upper()
-            else "PASS"
-        )
+        status = _infer_review_status(raw_text)
+        if status is None:
+            return (
+                None,
+                "Could not determine coding review status (`PASS` or `NEEDS_REVISION`) from unstructured output; return valid JSON matching `CodingDiscrepancyReportOutput`.",
+            )
         return (
             CodingDiscrepancyReportOutput(
                 subject=subj,
@@ -276,11 +307,12 @@ def extract_structured_model(
             None,
         )  # type: ignore[return-value]
     elif model_cls is CodingFinalSummaryOutput:
-        verdict = (
-            "NEEDS_REVISION"
-            if "NEEDS_REVISION" in raw_text.upper() or "NEEDS REVISION" in raw_text.upper()
-            else "APPROVED"
-        )
+        verdict = _infer_final_verdict(raw_text)
+        if verdict is None:
+            return (
+                None,
+                "Could not determine coding final verdict (`APPROVED` or `NEEDS_REVISION`) from unstructured output; return valid JSON matching `CodingFinalSummaryOutput`.",
+            )
         return (
             CodingFinalSummaryOutput(
                 subject=subj,

@@ -380,24 +380,80 @@ async def verify_request_against_indexed_syllabus(
             verify_parts.extend(attachment_parts)
         verify_parts.append(types.Part(text=verifier_text))
 
-        resp = await client.aio.models.generate_content(
-            model=model,
-            contents=[types.Content(role="user", parts=verify_parts)],
-            config=types.GenerateContentConfig(
-                temperature=0.0,
-                max_output_tokens=16,
-            ),
-        )
-        verdict = (getattr(resp, "text", None) or "").strip().upper()
-        if verdict.startswith("DENY"):
-            logger.info(
-                "Indexed-syllabus verifier DENIED request (allowed=%s, attachments=%s): %s",
+        resp = None
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                resp = await client.aio.models.generate_content(
+                    model=model,
+                    contents=[types.Content(role="user", parts=verify_parts)],
+                    config=types.GenerateContentConfig(
+                        temperature=0.0,
+                        max_output_tokens=16,
+                    ),
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0:
+                    continue
+
+        if resp is None:
+            logger.warning(
+                "Indexed-syllabus verifier failed after retry (allowed=%s, attachments=%s): %s",
                 sorted(allowed_norm),
                 has_attachments,
-                text[:120],
+                last_exc,
             )
+            if _local_syllabus_overlap_ok(text, syllabus_map, has_attachments=has_attachments):
+                return True, ""
             return False, format_out_of_scope_reply(allowed_norm, has_attachments=has_attachments)
-    except Exception as exc:
-        logger.debug("Indexed-syllabus verifier skipped due to error: %s", exc)
 
-    return True, ""
+        verdict = (getattr(resp, "text", None) or "").strip().upper()
+        if verdict.startswith("ALLOW"):
+            return True, ""
+        logger.info(
+            "Indexed-syllabus verifier DENIED or returned non-ALLOW verdict %r (allowed=%s, attachments=%s): %s",
+            verdict,
+            sorted(allowed_norm),
+            has_attachments,
+            text[:120],
+        )
+        return False, format_out_of_scope_reply(allowed_norm, has_attachments=has_attachments)
+    except Exception as exc:
+        logger.warning(
+            "Indexed-syllabus verifier failed unexpectedly (allowed=%s, attachments=%s): %s",
+            sorted(allowed_norm),
+            has_attachments,
+            exc,
+        )
+        return False, format_out_of_scope_reply(allowed_norm, has_attachments=has_attachments)
+
+
+def _local_syllabus_overlap_ok(
+    user_text: str,
+    syllabus_map: dict[str, str],
+    *,
+    has_attachments: bool = False,
+) -> bool:
+    """Conservative lexical fallback when the LLM scope verifier is unavailable."""
+    if has_attachments or not user_text:
+        return False
+    stop = {
+        "the", "and", "for", "with", "that", "this", "from", "what", "how", "why",
+        "can", "you", "about", "please", "give", "make", "create", "generate",
+        "explain", "help", "question", "questions", "paper", "problem", "problems",
+    }
+    prompt_tokens = {
+        tok
+        for tok in re.findall(r"[A-Za-z0-9_+#-]{3,}", user_text.lower())
+        if tok not in stop
+    }
+    if not prompt_tokens:
+        return False
+    corpus_tokens: set[str] = set()
+    for subj, summary in syllabus_map.items():
+        corpus_tokens.add(subj.lower())
+        corpus_tokens.update(re.findall(r"[A-Za-z0-9_+#-]{3,}", (summary or "").lower()))
+    return bool(prompt_tokens & corpus_tokens)
+

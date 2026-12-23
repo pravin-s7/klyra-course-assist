@@ -66,8 +66,10 @@ async def _run_voice_session(
         _voice_response_enabled() if voice_response is None else bool(voice_response)
     )
 
+    from klyra.llm_config import DEFAULT_VOICE_MODEL
+
     api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-    model = os.environ.get("KLYRA_VOICE_MODEL") or "gemini-3.1-flash-live-preview"
+    model = os.environ.get("KLYRA_VOICE_MODEL") or DEFAULT_VOICE_MODEL
     voice_name = os.environ.get("KLYRA_VOICE_NAME") or "Puck"
     client = genai.Client(api_key=api_key)
 

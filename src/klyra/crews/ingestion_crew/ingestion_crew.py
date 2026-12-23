@@ -13,7 +13,7 @@ from crewai.agents.agent_builder.base_agent import BaseAgent
 from crewai.project import CrewBase, agent, crew, task
 
 from klyra.crews.base_task import KlyraTask
-from klyra.llm_config import default_llm, default_embedder
+from klyra.llm_config import default_embedder, parser_llm
 from klyra.models.task_outputs import (
     DocumentParseReportOutput,
     SyllabusIndexReportOutput,
@@ -45,7 +45,7 @@ class IngestionCrew:
         return Agent(
             config=self.agents_config["document_parser"],  # type: ignore[index]
             tools=[DocumentParserTool()],
-            llm=default_llm(),
+            llm=parser_llm(),
             verbose=True,
         )
 
@@ -54,7 +54,7 @@ class IngestionCrew:
         return Agent(
             config=self.agents_config["syllabus_indexer"],  # type: ignore[index]
             tools=[FetchParsedChunksTool(), WriteSyllabusEntriesTool(), ReportSyllabusGapsTool()],
-            llm=default_llm(),
+            llm=parser_llm(),
             verbose=True,
         )
 
