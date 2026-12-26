@@ -33,6 +33,8 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.exc import NoInspectionAvailable
 
 from klyra.auth.dependencies import get_current_user, require_admin
 from klyra.storage import repo
@@ -114,6 +116,17 @@ def _json_loads(raw, fallback):
         return fallback
 
 
+def _safe_record_attr(record, attr: str, default=None):
+    """Read an attribute from an ORM record without triggering lazy loads on unloaded columns."""
+    try:
+        state = sa_inspect(record)
+        if attr in state.unloaded:
+            return default
+    except NoInspectionAvailable:
+        pass
+    return getattr(record, attr, default)
+
+
 def _normalize_session_history(record) -> list[dict]:
     """Normalize chat history events for a session record.
 
@@ -124,7 +137,7 @@ def _normalize_session_history(record) -> list[dict]:
     - Fallback to `gemini_history_json` when `ui_history_json` has no visible items
     - Backfilling `"timestamp"` on events using `record.created_at` / `record.modified_at`
     """
-    raw_history = _json_loads(record.ui_history_json, [])
+    raw_history = _json_loads(_safe_record_attr(record, "ui_history_json", []), [])
     try:
         from klyra.web.routes.sessions import ACTIVE_SESSIONS
 
@@ -170,7 +183,7 @@ def _normalize_session_history(record) -> list[dict]:
 
     # Fallback: if ui_history_json only had turn_complete or was empty, check gemini_history_json
     if not visible:
-        gem = _json_loads(getattr(record, "gemini_history_json", "{}"), {})
+        gem = _json_loads(_safe_record_attr(record, "gemini_history_json", "{}"), {})
         gem_hist = gem.get("history", []) if isinstance(gem, dict) else []
         for turn in gem_hist:
             if not isinstance(turn, dict):
@@ -211,14 +224,15 @@ def admin_stats(user: UserRecord = Depends(get_current_user)):
         else []
     )
 
-    all_sessions = repo.list_chat_sessions(owner_id=None)
-    all_sessions_sorted = sorted(
-        all_sessions,
-        key=lambda r: (getattr(r, "modified_at", None) or r.created_at or ""),
-        reverse=True,
+    top_sessions = repo.list_chat_sessions(
+        owner_id=None,
+        include_ui_history=True,
+        include_gemini_history=True,
+        order_by="modified_desc",
+        limit=10,
     )
     recent_sessions = []
-    for r in all_sessions_sorted[:10]:
+    for r in top_sessions:
         owner = users_by_id.get(r.owner_id)
         norm_hist = _normalize_session_history(r)
         recent_sessions.append(
@@ -676,7 +690,11 @@ def get_admin_logs(
 
     # 2. User chat activity logs (prompts, responses, tool runs)
     try:
-        for sess in repo.list_chat_sessions(owner_id=None):
+        for sess in repo.list_chat_sessions(
+            owner_id=None,
+            include_ui_history=True,
+            include_gemini_history=True,
+        ):
             uname = users_by_id.get(sess.owner_id, "unknown")
             norm_hist = _normalize_session_history(sess)
             if not norm_hist:
@@ -951,13 +969,17 @@ def admin_all_sessions(user: UserRecord = Depends(get_current_user)):
     counts_by_user: dict[str, int] = {u.id: 0 for u in all_users}
 
     sessions: list[dict] = []
-    for r in repo.list_chat_sessions(owner_id=None):
+    for r in repo.list_chat_sessions(
+        owner_id=None,
+        include_ui_history=True,
+        include_gemini_history=True,
+        order_by="modified_desc",
+    ):
         owner = users_by_id.get(r.owner_id)
         if r.owner_id in counts_by_user:
             counts_by_user[r.owner_id] += 1
         sessions.append(_serialize_admin_session(r, owner))
 
-    sessions.sort(key=lambda s: s["modified_at"] or s["created_at"], reverse=True)
     users_summary = [
         {
             "id": u.id,
@@ -985,9 +1007,13 @@ def admin_user_sessions(user_id: str, user: UserRecord = Depends(get_current_use
         raise HTTPException(status_code=404, detail="User not found")
     sessions = [
         _serialize_admin_session(r, target)
-        for r in repo.list_chat_sessions(owner_id=user_id)
+        for r in repo.list_chat_sessions(
+            owner_id=user_id,
+            include_ui_history=True,
+            include_gemini_history=True,
+            order_by="modified_desc",
+        )
     ]
-    sessions.sort(key=lambda s: s["modified_at"] or s["created_at"], reverse=True)
     return {"sessions": sessions}
 
 

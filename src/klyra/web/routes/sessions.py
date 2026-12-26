@@ -75,7 +75,10 @@ def _own_session_or_404(session_id: str, user: UserRecord):
 @router.get("/api/sessions")
 def get_sessions(user: UserRecord = Depends(get_current_user)):
     """Return the user's own chat sessions (admin uses /api/admin/ for others')."""
-    records = repo.list_chat_sessions(owner_id=user.id)
+    records = repo.list_chat_sessions(
+        owner_id=user.id,
+        order_by="pinned_created_desc",
+    )
     sessions = [
         {
             "id": r.session_id,
@@ -85,8 +88,6 @@ def get_sessions(user: UserRecord = Depends(get_current_user)):
         }
         for r in records
     ]
-    sessions.sort(key=lambda x: x["created_at"], reverse=True)
-    sessions.sort(key=lambda x: x.get("pinned", False), reverse=True)
     return {"sessions": sessions}
 
 
