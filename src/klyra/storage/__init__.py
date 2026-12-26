@@ -6,6 +6,7 @@ Uses the same DATABASE_URL resolution as services/job_store.py:
 """
 from klyra.storage.db import get_session_factory, init_db  # noqa: F401
 from klyra.storage.models import (  # noqa: F401
+    ChatSessionHistoryRecord,
     ChatSessionRecord,
     FileOwnershipRecord,
     UserRecord,

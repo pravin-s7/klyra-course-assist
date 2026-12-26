@@ -37,6 +37,7 @@ from pydantic import BaseModel
 from klyra.auth.dependencies import get_current_user, require_admin
 from klyra.storage import repo
 from klyra.storage.models import UserRecord
+from klyra.storage.session_summary import normalize_session_history_events
 
 router = APIRouter(tags=["admin"])
 
@@ -135,64 +136,12 @@ def _normalize_session_history(record) -> list[dict]:
     except Exception:
         pass
 
-    default_user_ts = getattr(record, "created_at", "") or ""
-    default_bot_ts = (
-        getattr(record, "modified_at", "")
-        or getattr(record, "created_at", "")
-        or ""
+    return normalize_session_history_events(
+        raw_history,
+        getattr(record, "gemini_history_json", "{}"),
+        created_at=getattr(record, "created_at", "") or "",
+        modified_at=getattr(record, "modified_at", "") or "",
     )
-
-    visible: list[dict] = []
-    for item in raw_history:
-        if isinstance(item, (list, tuple)) and len(item) >= 2:
-            role, text = item[0], item[1]
-            ev_type = "user_transcript" if role == "user" else "klyra_text"
-            ts = item[2] if len(item) >= 3 and item[2] else (
-                default_user_ts if role == "user" else default_bot_ts
-            )
-            visible.append({"type": ev_type, "text": str(text), "timestamp": ts})
-        elif isinstance(item, dict):
-            ev_type = item.get("type", "")
-            if ev_type in ("turn_complete", "tool_start"):
-                continue
-            ev_copy = dict(item)
-            if ev_type == "klyra_transcript":
-                ev_copy["type"] = "klyra_text"
-                ev_type = "klyra_text"
-            if not ev_copy.get("timestamp"):
-                ev_copy["timestamp"] = (
-                    default_user_ts
-                    if ev_type == "user_transcript"
-                    else default_bot_ts
-                )
-            if ev_type in ("user_transcript", "klyra_text", "tool_done", "file_link"):
-                visible.append(ev_copy)
-
-    # Fallback: if ui_history_json only had turn_complete or was empty, check gemini_history_json
-    if not visible:
-        gem = _json_loads(getattr(record, "gemini_history_json", "{}"), {})
-        gem_hist = gem.get("history", []) if isinstance(gem, dict) else []
-        for turn in gem_hist:
-            if not isinstance(turn, dict):
-                continue
-            role = turn.get("role", "")
-            parts = turn.get("parts", [])
-            texts = [
-                p.get("text", "")
-                for p in parts
-                if isinstance(p, dict) and p.get("text")
-            ]
-            combined = "\n".join(t for t in texts if t.strip()).strip()
-            if combined:
-                visible.append(
-                    {
-                        "type": "user_transcript" if role == "user" else "klyra_text",
-                        "text": combined,
-                        "timestamp": default_user_ts if role == "user" else default_bot_ts,
-                    }
-                )
-
-    return visible
 
 
 @router.get("/api/admin/stats")
@@ -211,16 +160,10 @@ def admin_stats(user: UserRecord = Depends(get_current_user)):
         else []
     )
 
-    all_sessions = repo.list_chat_sessions(owner_id=None)
-    all_sessions_sorted = sorted(
-        all_sessions,
-        key=lambda r: (getattr(r, "modified_at", None) or r.created_at or ""),
-        reverse=True,
-    )
+    recent_records = repo.list_chat_sessions(owner_id=None, order_by="recent", limit=10)
     recent_sessions = []
-    for r in all_sessions_sorted[:10]:
+    for r in recent_records:
         owner = users_by_id.get(r.owner_id)
-        norm_hist = _normalize_session_history(r)
         recent_sessions.append(
             {
                 "session_id": r.session_id,
@@ -229,7 +172,7 @@ def admin_stats(user: UserRecord = Depends(get_current_user)):
                 "owner_username": owner.username if owner else "unknown",
                 "created_at": r.created_at,
                 "modified_at": getattr(r, "modified_at", None) or r.created_at,
-                "message_count": len(norm_hist),
+                "message_count": int(getattr(r, "message_count", 0) or 0),
             }
         )
 
@@ -676,7 +619,7 @@ def get_admin_logs(
 
     # 2. User chat activity logs (prompts, responses, tool runs)
     try:
-        for sess in repo.list_chat_sessions(owner_id=None):
+        for sess in repo.list_chat_sessions_with_history(owner_id=None):
             uname = users_by_id.get(sess.owner_id, "unknown")
             norm_hist = _normalize_session_history(sess)
             if not norm_hist:
@@ -905,26 +848,7 @@ def get_admin_jobs(user: UserRecord = Depends(get_current_user)):
 
 
 def _serialize_admin_session(record, owner: UserRecord | None = None) -> dict:
-    """Serialize a chat session record with message, attachment, and generated-file counts."""
-    norm_hist = _normalize_session_history(record)
-    attachment_count = 0
-    file_link_count = 0
-    preview = ""
-    for ev in norm_hist:
-        if not isinstance(ev, dict):
-            continue
-        ev_type = ev.get("type", "")
-        if ev_type == "user_transcript":
-            atts = ev.get("attachments")
-            if isinstance(atts, list):
-                attachment_count += len(atts)
-            if not preview:
-                txt = str(ev.get("text") or "").strip()
-                if txt:
-                    preview = txt[:140]
-        elif ev_type == "file_link":
-            file_link_count += 1
-
+    """Serialize a chat session record using precomputed summary columns."""
     return {
         "session_id": record.session_id,
         "title": record.title or "Untitled Chat",
@@ -935,10 +859,10 @@ def _serialize_admin_session(record, owner: UserRecord | None = None) -> dict:
         "owner_role": owner.role if owner else "",
         "created_at": record.created_at,
         "modified_at": getattr(record, "modified_at", None) or record.created_at,
-        "message_count": len(norm_hist),
-        "attachment_count": attachment_count,
-        "file_link_count": file_link_count,
-        "preview": preview,
+        "message_count": int(getattr(record, "message_count", 0) or 0),
+        "attachment_count": int(getattr(record, "attachment_count", 0) or 0),
+        "file_link_count": int(getattr(record, "file_link_count", 0) or 0),
+        "preview": str(getattr(record, "preview", "") or ""),
     }
 
 
@@ -951,13 +875,12 @@ def admin_all_sessions(user: UserRecord = Depends(get_current_user)):
     counts_by_user: dict[str, int] = {u.id: 0 for u in all_users}
 
     sessions: list[dict] = []
-    for r in repo.list_chat_sessions(owner_id=None):
+    for r in repo.list_chat_sessions(owner_id=None, order_by="recent"):
         owner = users_by_id.get(r.owner_id)
         if r.owner_id in counts_by_user:
             counts_by_user[r.owner_id] += 1
         sessions.append(_serialize_admin_session(r, owner))
 
-    sessions.sort(key=lambda s: s["modified_at"] or s["created_at"], reverse=True)
     users_summary = [
         {
             "id": u.id,
@@ -985,9 +908,8 @@ def admin_user_sessions(user_id: str, user: UserRecord = Depends(get_current_use
         raise HTTPException(status_code=404, detail="User not found")
     sessions = [
         _serialize_admin_session(r, target)
-        for r in repo.list_chat_sessions(owner_id=user_id)
+        for r in repo.list_chat_sessions(owner_id=user_id, order_by="recent")
     ]
-    sessions.sort(key=lambda s: s["modified_at"] or s["created_at"], reverse=True)
     return {"sessions": sessions}
 
 

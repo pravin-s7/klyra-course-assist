@@ -1,19 +1,23 @@
 """ORM models for users, chat sessions, and generated-file ownership."""
 from __future__ import annotations
 
-from sqlalchemy import Boolean, Column, String, Text, JSON
-from sqlalchemy.orm import declarative_base
+from sqlalchemy import Boolean, Column, ForeignKey, Integer, String, Text, JSON, TypeDecorator
+from sqlalchemy.orm import declarative_base, deferred, relationship
 from sqlalchemy.dialects.postgresql import JSONB
 
 Base = declarative_base()
 
-class JSONBType(JSON):
+
+class JSONBType(TypeDecorator):
     """Platform-independent JSONB type. Uses JSONB on PostgreSQL, JSON on others."""
+
+    impl = JSON
+    cache_ok = True
+
     def load_dialect_impl(self, dialect):
-        if dialect.name == 'postgresql':
+        if dialect.name == "postgresql":
             return dialect.type_descriptor(JSONB())
-        else:
-            return dialect.type_descriptor(JSON())
+        return dialect.type_descriptor(JSON())
 
 
 class UserRecord(Base):
@@ -41,8 +45,54 @@ class ChatSessionRecord(Base):
     pinned = Column(Boolean, nullable=False, default=False)
     created_at = Column(String, nullable=False)
     modified_at = Column(String, nullable=True)
+    message_count = Column(Integer, nullable=False, default=0)
+    attachment_count = Column(Integer, nullable=False, default=0)
+    file_link_count = Column(Integer, nullable=False, default=0)
+    preview = Column(Text, nullable=False, default="")
+    # Legacy inline columns kept deferred during the migration phase so rolling
+    # deployments or interrupted backfills never lose conversation history.
+    legacy_ui_history_json = deferred(
+        Column("ui_history_json", JSONBType, nullable=False, default=list)
+    )
+    legacy_gemini_history_json = deferred(
+        Column("gemini_history_json", JSONBType, nullable=False, default=dict)
+    )
+
+    history = relationship(
+        "ChatSessionHistoryRecord",
+        uselist=False,
+        back_populates="session",
+        lazy="raise_on_sql",
+        passive_deletes=True,
+    )
+
+    @property
+    def ui_history_json(self):
+        hist = self.__dict__.get("history")
+        if hist is not None:
+            return hist.ui_history_json
+        return getattr(self, "_fallback_ui_history_json", [])
+
+    @property
+    def gemini_history_json(self):
+        hist = self.__dict__.get("history")
+        if hist is not None:
+            return hist.gemini_history_json
+        return getattr(self, "_fallback_gemini_history_json", {})
+
+
+class ChatSessionHistoryRecord(Base):
+    __tablename__ = "chat_session_histories"
+
+    session_id = Column(
+        String,
+        ForeignKey("chat_sessions.session_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
     ui_history_json = Column(JSONBType, nullable=False, default=list)
     gemini_history_json = Column(JSONBType, nullable=False, default=dict)
+
+    session = relationship("ChatSessionRecord", back_populates="history")
 
 
 class FileOwnershipRecord(Base):
