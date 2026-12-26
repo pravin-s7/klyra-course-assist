@@ -76,16 +76,20 @@ solve_verify_revised_task:
     you used.
 
     **DIAGRAM-BASED QUESTIONS:**
-    For any question with an embedded diagram, use the inline `[Diagram Ground Truth — Internal]`
+    For any question with an embedded diagram, read the inline `[Diagram Ground Truth — Internal]`
     block when present or call `get_diagram_ground_truth(subject, image_path)` with the exact path
-    from `diagram_markdown`, AND call `inspect_diagram_image(subject, image_path)` to verify the
-    rendered PNG pixels agree with the stem and ground truth. Flag any mismatch explicitly.
+    from `diagram_markdown`. Call `inspect_diagram_image(subject, image_path)` ONLY if ground truth
+    is `NOT FOUND` / `UNVERIFIED` or contradicts the stem/options. Flag any mismatch explicitly.
 
-    **COMPUTATIONAL QUESTIONS (USE `run_code`):**
-    For computational/procedural questions (algorithm tracing, graph/matrix calculations, SQL,
-    numerical derivations, code tracing), execute a verification script using `run_code` (Python,
-    SQLite, or PostgreSQL) to confirm your exact final answer before writing it, and still show the
-    clear step-by-step derivation.
+    **COMPUTATIONAL, PSEUDOCODE & BUGGY-CODE / SYNTAX QUESTIONS (`run_code` RULES):**
+    - For self-contained runnable SQL, code tracing, or numerical NAT math, you may run a short
+      helper script via `run_code` (Python, SQLite, or PostgreSQL) to confirm your exact final
+      answer, while always showing the clear step-by-step human derivation.
+    - NEVER pass raw course pseudocode (e.g. CT procedures), Relational Algebra/TRC/DRC, or
+      incomplete snippets missing external tables/files directly into `run_code`.
+    - For questions intentionally testing syntax errors, invalid DDL/SQL, or buggy code behavior,
+      a compile/syntax/SQL error CONFIRMS the invalid option or exception — NEVER flag the
+      question as broken/ambiguous because an intentionally buggy snippet failed to compile!
 
     If a revised question has more than one valid answer, or none, say so explicitly.
 

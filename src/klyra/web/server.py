@@ -2,12 +2,14 @@
 WebSocket chat/voice, and the `/api/v1` Celery-backed REST endpoints."""
 from __future__ import annotations
 
+import hmac
 import logging
+import os
 import socket
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -16,16 +18,17 @@ load_dotenv(Path.cwd() / ".env")
 
 logger = logging.getLogger(__name__)
 
-# Fix IPv6 websocket handshake timeout on some Linux/WSL systems
-_old_getaddrinfo = socket.getaddrinfo
+# Optional IPv4 preference for WSL/Linux hosts where IPv6 handshakes stall
+if os.environ.get("KLYRA_FORCE_IPV4", "1") != "0" and getattr(
+    socket.getaddrinfo, "__name__", ""
+) != "_ipv4_only_getaddrinfo":
+    _old_getaddrinfo = socket.getaddrinfo
 
+    def _ipv4_only_getaddrinfo(*args, **kwargs):
+        responses = _old_getaddrinfo(*args, **kwargs)
+        return [r for r in responses if r[0] == socket.AF_INET] or responses
 
-def _ipv4_only_getaddrinfo(*args, **kwargs):
-    responses = _old_getaddrinfo(*args, **kwargs)
-    return [r for r in responses if r[0] == socket.AF_INET] or responses
-
-
-socket.getaddrinfo = _ipv4_only_getaddrinfo
+    socket.getaddrinfo = _ipv4_only_getaddrinfo
 
 from klyra.api.dependencies import limiter  # noqa: E402
 from klyra.api.routes import (  # noqa: E402
@@ -40,6 +43,10 @@ from klyra.api.routes import (  # noqa: E402
     transcript as api_transcript,
 )
 from klyra.auth.bootstrap import ensure_bootstrap  # noqa: E402
+from klyra.auth.dependencies import (  # noqa: E402
+    can_access_subject,
+    try_get_current_user,
+)
 from klyra.auth.google_oauth import router as google_oauth_router  # noqa: E402
 from klyra.auth.routes import router as auth_router  # noqa: E402
 from klyra.models.responses import HealthResponse  # noqa: E402
@@ -88,6 +95,43 @@ app = FastAPI(title="Klyra Web", version="0.1.0")
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
+
+@app.middleware("http")
+async def _security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'self'")
+    return response
+
+
+def require_web_or_api_auth(
+    request: Request,
+    x_api_key: str | None = Header(default=None),
+) -> None:
+    """Require either a valid configured X-API-Key OR a logged-in Web Studio session
+    (with subject-level RBAC when `{subject}` is in the route path)."""
+    expected_key = os.environ.get("KLYRA_API_KEY", "")
+    if expected_key and x_api_key and hmac.compare_digest(
+        x_api_key.encode("utf-8"), expected_key.encode("utf-8")
+    ):
+        return
+
+    user = try_get_current_user(request)
+    if user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required (session cookie or valid X-API-Key)",
+        )
+    subject = request.path_params.get("subject")
+    if subject and not can_access_subject(user, str(subject)):
+        raise HTTPException(
+            status_code=403,
+            detail="You are not assigned to this course",
+        )
+
+
 # Auth & Admin routers
 app.include_router(auth_router)
 app.include_router(google_oauth_router)
@@ -98,16 +142,17 @@ app.include_router(files_router)
 app.include_router(sessions_router)
 app.include_router(ws_chat_router)
 
-# Unified REST v1 API routers (Celery / background job API)
-app.include_router(api_files.router, prefix="/api/v1")
-app.include_router(api_ingestion.router, prefix="/api/v1")
-app.include_router(api_generation.router, prefix="/api/v1")
-app.include_router(api_revision.router, prefix="/api/v1")
-app.include_router(api_conversion.router, prefix="/api/v1")
-app.include_router(api_teaching_material.router, prefix="/api/v1")
-app.include_router(api_coding_problem.router, prefix="/api/v1")
-app.include_router(api_transcript.router, prefix="/api/v1")
-app.include_router(api_jobs.router, prefix="/api/v1")
+# Unified REST v1 API routers (authenticated via session cookie or X-API-Key on Web Studio)
+_v1_deps = [Depends(require_web_or_api_auth)]
+app.include_router(api_files.router, prefix="/api/v1", dependencies=_v1_deps)
+app.include_router(api_ingestion.router, prefix="/api/v1", dependencies=_v1_deps)
+app.include_router(api_generation.router, prefix="/api/v1", dependencies=_v1_deps)
+app.include_router(api_revision.router, prefix="/api/v1", dependencies=_v1_deps)
+app.include_router(api_conversion.router, prefix="/api/v1", dependencies=_v1_deps)
+app.include_router(api_teaching_material.router, prefix="/api/v1", dependencies=_v1_deps)
+app.include_router(api_coding_problem.router, prefix="/api/v1", dependencies=_v1_deps)
+app.include_router(api_transcript.router, prefix="/api/v1", dependencies=_v1_deps)
+app.include_router(api_jobs.router, prefix="/api/v1", dependencies=_v1_deps)
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -141,8 +186,9 @@ async def admin_page():
 @app.get("/static/{filename}")
 async def static_file(filename: str):
     """Serve CSS/JS assets."""
+    static_root = _STATIC_DIR.resolve()
     file_path = (_STATIC_DIR / filename).resolve()
-    if not str(file_path).startswith(str(_STATIC_DIR.resolve())):
+    if not file_path.is_relative_to(static_root) or file_path == static_root:
         return Response(status_code=403)
     if not file_path.exists():
         return Response(status_code=404)

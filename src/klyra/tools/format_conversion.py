@@ -102,6 +102,15 @@ class ConvertMarkdownToLatexInput(BaseModel):
     )
 
 
+def _resolve_under_dir(base_dir: Path, rel_name: str) -> Path:
+    """Resolve `rel_name` strictly inside `base_dir`, raising ValueError on path traversal."""
+    base_resolved = base_dir.resolve()
+    cand = (base_dir / rel_name.lstrip("/")).resolve()
+    if not cand.is_relative_to(base_resolved) or cand == base_resolved:
+        raise ValueError(f"Path '{rel_name}' escapes directory '{base_dir}'.")
+    return cand
+
+
 class ConvertMarkdownToLatexTool(BaseTool):
     name: str = "convert_markdown_to_latex"
     description: str = (
@@ -114,7 +123,10 @@ class ConvertMarkdownToLatexTool(BaseTool):
     args_schema: Type[BaseModel] = ConvertMarkdownToLatexInput
 
     def _run(self, subject: str, source_filename: str, title: str | None = None, template_name: str | None = None) -> str:
-        md_path = fs.generated_dir(subject) / source_filename
+        try:
+            md_path = _resolve_under_dir(fs.generated_dir(subject), source_filename)
+        except ValueError as exc:
+            return f"Conversion failed: {exc}"
         if not md_path.exists():
             return f"No such file: {md_path}"
 
@@ -138,7 +150,10 @@ class ConvertMarkdownToLatexTool(BaseTool):
             
         template_path = None
         if template_name:
-            template_path = fs.subject_dir(subject) / template_name
+            try:
+                template_path = _resolve_under_dir(fs.subject_dir(subject), template_name)
+            except ValueError as exc:
+                return f"Conversion failed: {exc}"
             if not template_path.exists():
                 return f"Template file not found: {template_path}"
                 
@@ -169,7 +184,10 @@ class ConvertLatexToMarkdownTool(BaseTool):
     args_schema: Type[BaseModel] = ConvertLatexToMarkdownInput
 
     def _run(self, subject: str, source_filename: str) -> str:
-        tex_path = fs.generated_dir(subject) / source_filename
+        try:
+            tex_path = _resolve_under_dir(fs.generated_dir(subject), source_filename)
+        except ValueError as exc:
+            return f"Conversion failed: {exc}"
         if not tex_path.exists():
             return f"No such file: {tex_path}"
         output_path = tex_path.with_suffix(".md")
@@ -219,7 +237,10 @@ class ReplaceInGeneratedFileTool(BaseTool):
     args_schema: Type[BaseModel] = ReplaceInGeneratedFileInput
 
     def _run(self, subject: str, filename: str, old_text: str, new_text: str) -> str:
-        path = fs.generated_dir(subject) / filename
+        try:
+            path = _resolve_under_dir(fs.generated_dir(subject), filename)
+        except ValueError as exc:
+            return f"Replace failed: {exc}"
         if not path.exists():
             return f"No such file: {path}"
         content = path.read_text()
@@ -260,10 +281,72 @@ def _resolve_qp_prefix_and_revision(filename: str) -> tuple[str, bool]:
     return stem, is_revised
 
 
+_BARE_LATEX_MATH_RE = re.compile(
+    r"\\(?:pi|sigma|bowtie|leftouterjoin|rightouterjoin|fullouterjoin|rho|cup|cap|div|"
+    r"land|lor|neg|exists|forall|in|notin|subseteq|subset|mid|rightarrow|leftarrow|"
+    r"leftrightarrow|le|ge|neq|approx|times|cdot|sum|prod|frac|sqrt|text|mathcal|"
+    r"mathbf|lceil|rceil|lfloor|rfloor|infty|alpha|beta|gamma|delta|theta|lambda|mu|omega)\b"
+)
+_SQL_OPTION_START_RE = re.compile(
+    r"^(?:SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|WITH|GRANT|REVOKE|TRUNCATE)\b",
+    re.IGNORECASE,
+)
+
+
+def _pretty_format_sql(sql_text: str) -> str:
+    """Format a single-line SQL query across clean clause lines so it fits LaTeX verbatim width."""
+    s = sql_text.strip()
+    if "\n" in s or len(s) <= 72:
+        return s
+    # Break before major top-level SQL clauses for readability in LaTeX verbatim
+    clause_re = re.compile(
+        r"\s+(?=(?:FROM|WHERE|GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|OFFSET|INNER\s+JOIN|LEFT\s+JOIN|RIGHT\s+JOIN|FULL\s+JOIN|JOIN|UNION(?:\s+ALL)?|SET|VALUES|ON\s+CONFLICT|ADD\s+CONSTRAINT|REFERENCES)\b)",
+        re.IGNORECASE,
+    )
+    return clause_re.sub("\n", s)
+
+
+def _strip_outer_math_delimiters(text: str) -> str | None:
+    """If `text` is a single pure math expression (`$...$`, `$$...$$`, `\\[...\\]`, `\\(...\\)`,
+    or bare LaTeX math with commands), return the inner LaTeX math string; else None."""
+    s = text.strip()
+    if not s:
+        return None
+    if s.startswith("$$") and s.endswith("$$") and s.count("$$") == 2:
+        return s[2:-2].strip()
+    if s.startswith(r"\[") and s.endswith(r"\]"):
+        return s[2:-2].strip()
+    if s.startswith(r"\(") and s.endswith(r"\)"):
+        return s[2:-2].strip()
+    if s.startswith("$") and s.endswith("$") and s.count("$") == 2:
+        return s[1:-1].strip()
+    if (
+        "$" not in s
+        and "`" not in s
+        and "\n" not in s
+        and _BARE_LATEX_MATH_RE.search(s)
+        and (s.startswith("\\") or s.startswith("{") or s.startswith("("))
+    ):
+        return s
+    return None
+
+
 def _escape_latex_prose(text: str) -> str:
     """Escape LaTeX special characters in plain prose while preserving math & LaTeX commands."""
     if not text:
         return ""
+    stripped = text.strip()
+    # If the entire line is bare LaTeX math without $ delimiters (e.g. `\pi_C(...)`), wrap it
+    if (
+        "$" not in stripped
+        and r"\(" not in stripped
+        and r"\[" not in stripped
+        and "`" not in stripped
+        and _BARE_LATEX_MATH_RE.search(stripped)
+        and (stripped.startswith("\\") or stripped.startswith(r"\{"))
+    ):
+        return f"${stripped}$"
+
     # Split out inline/display math ($...$, $$...$$, \(...\), \[...\]) so we don't mangle math
     math_pattern = re.compile(
         r"(\$\$.*?\$\$|\$[^$\n]+\$|\\\(.*?\\\)|\\\[.*?\\\])",
@@ -345,8 +428,11 @@ def _escape_latex_prose(text: str) -> str:
     return "".join(out)
 
 
-def _convert_markdown_table_to_latex(table_lines: list[str]) -> str:
-    """Convert a Markdown pipe table into a centered LaTeX tabular with \\hline borders."""
+def _convert_markdown_table_to_latex(
+    table_lines: list[str], *, centered: bool = True, indent: str = ""
+) -> str:
+    """Convert a Markdown pipe table into a LaTeX tabular with \\hline between every row
+    (matching DBMS_QP_May_2026.tex)."""
     rows: list[list[str]] = []
     for line in table_lines:
         stripped = line.strip()
@@ -362,26 +448,25 @@ def _convert_markdown_table_to_latex(table_lines: list[str]) -> str:
         return ""
     num_cols = max(len(r) for r in rows)
     col_spec = "|" + "|".join(["c"] * num_cols) + "|"
-    tex_lines = [
-        r"\begin{center}",
-        rf"\begin{{tabular}}{{{col_spec}}}",
-        r"\hline",
-    ]
+    tex_lines: list[str] = []
+    if centered:
+        tex_lines.append(f"{indent}\\begin{{center}}")
+    tex_lines.append(f"{indent}\\begin{{tabular}}{{{col_spec}}}")
+    tex_lines.append(f"{indent}\\hline")
     for r_idx, row in enumerate(rows):
         padded = row + [""] * (num_cols - len(row))
         if r_idx == 0:
             formatted_cells = [
-                rf"\textbf{{{_escape_latex_prose(c.replace('**', '').strip())}}}"
+                rf"\textit{{{_escape_latex_prose(c.replace('**', '').replace('*', '').strip())}}}"
                 for c in padded
             ]
-            tex_lines.append(" & ".join(formatted_cells) + r" \\")
-            tex_lines.append(r"\hline")
         else:
             formatted_cells = [_escape_latex_prose(c) for c in padded]
-            tex_lines.append(" & ".join(formatted_cells) + r" \\")
-    tex_lines.append(r"\hline")
-    tex_lines.append(r"\end{tabular}")
-    tex_lines.append(r"\end{center}")
+        tex_lines.append(f"{indent}" + " & ".join(formatted_cells) + r"\\")
+        tex_lines.append(f"{indent}\\hline")
+    tex_lines.append(f"{indent}\\end{{tabular}}")
+    if centered:
+        tex_lines.append(f"{indent}\\end{{center}}")
     return "\n".join(tex_lines)
 
 
@@ -464,34 +549,119 @@ def _markdown_block_to_exam_latex(md_text: str) -> str:
 
 
 def _extract_correct_option_letters(correct_answer: str, num_options: int = 4) -> list[str]:
-    """Extract normalized uppercase option letters (e.g. ['B'] or ['A', 'C']) from correct_answer."""
+    """Extract normalized uppercase option letters (e.g. ['B'] or ['A', 'C']) from correct_answer
+    without falsely matching the lowercase English article 'a' inside prose explanations."""
     if not correct_answer:
         return []
+    text = correct_answer.strip()
     valid_letters = {chr(ord("A") + i) for i in range(max(num_options, 6))}
     found: list[str] = []
-    # Match (A), (b), Option A, or standalone capital/lowercase letters separated by commas/spaces
+
+    # 1. Pure compact letter list, e.g. "b", "a, c", "A and D"
+    if re.fullmatch(r"[A-Fa-f](?:\s*(?:,|and|&)\s*[A-Fa-f])*", text, flags=re.IGNORECASE):
+        for ch in re.findall(r"[A-Fa-f]", text):
+            up = ch.upper()
+            if up in valid_letters and up not in found:
+                found.append(up)
+        return found
+
+    # 2. Explicit option markers: `(a)`, `(B)`, `Option A`, `Options A, C`, `b)`, `B.`
     for m in re.finditer(
-        r"\(([a-zA-Z])\)|\bOption(?:s)?\s+([a-zA-Z])\b|\b([A-Fa-f])\b",
-        correct_answer,
+        r"\(([a-zA-Z])\)"
+        r"|\bOption(?:s)?\s+([a-fA-F](?:\s*(?:,|and|&)\s*[a-fA-F])*)\b"
+        r"|(?:^|[\s,;:])([a-fA-F])[.)](?=\s|$)",
+        text,
+        flags=re.IGNORECASE,
     ):
-        letter = (m.group(1) or m.group(2) or m.group(3) or "").upper()
-        if letter in valid_letters and letter not in found:
-            found.append(letter)
+        if m.group(1):
+            candidates = [m.group(1)]
+        elif m.group(2):
+            candidates = re.findall(r"[a-fA-F]", m.group(2))
+        else:
+            candidates = [m.group(3)]
+        for ch in candidates:
+            up = ch.upper()
+            if up in valid_letters and up not in found:
+                found.append(up)
+    if found:
+        return found
+
+    # 3. Fallback: standalone UPPERCASE letters only (never lowercase 'a' prose article)
+    for m in re.finditer(r"\b([A-F])\b", text):
+        up = m.group(1)
+        if up in valid_letters and up not in found:
+            found.append(up)
     return found
 
 
+def _format_choice_body(opt_text: str, choice_cmd: str = r"\choice") -> str:
+    """Format a single \\choice / \\CorrectChoice entry matching DBMS_QP_May_2026.tex:
+    - SQL / fenced code options -> \\begin{verbatim} ... \\end{verbatim}
+    - Pipe table options -> \\begin{tabular}{|c|...|} ... \\end{tabular}
+    - Pure math / RA / TRC / DRC options -> \\[ ... \\]
+    - Plain prose options -> inline escaped LaTeX
+    """
+    raw = opt_text.strip()
+
+    # 1. Fenced code block option (```sql ... ```)
+    fence_m = re.fullmatch(r"```[^\n]*\n(.*?)```", raw, flags=re.DOTALL)
+    if fence_m:
+        code_lines = [
+            f"    {ln}" if ln.strip() else ""
+            for ln in fence_m.group(1).strip("\n").splitlines()
+        ]
+        return (
+            f"    {choice_cmd}\n"
+            "    \\begin{verbatim}\n"
+            + "\n".join(code_lines)
+            + "\n    \\end{verbatim}"
+        )
+
+    # 2. Inline SQL query option (not wrapped in backticks/prose explanation)
+    if _SQL_OPTION_START_RE.match(raw) and "$" not in raw:
+        pretty = _pretty_format_sql(raw)
+        code_lines = [f"    {ln}" for ln in pretty.splitlines()]
+        return (
+            f"    {choice_cmd}\n"
+            "    \\begin{verbatim}\n"
+            + "\n".join(code_lines)
+            + "\n    \\end{verbatim}"
+        )
+
+    # 3. Markdown pipe table option
+    lines = [ln for ln in raw.splitlines() if ln.strip()]
+    if (
+        len(lines) >= 2
+        and all(ln.strip().startswith("|") for ln in lines)
+        and re.match(r"^\s*\|[\s:\-\|]+\|\s*$", lines[1])
+    ):
+        tbl = _convert_markdown_table_to_latex(lines, centered=False, indent="    ")
+        return f"    {choice_cmd}\n{tbl}"
+
+    # 4. Pure math / RA / TRC / DRC option -> display math \[ ... \]
+    math_inner = _strip_outer_math_delimiters(raw)
+    if math_inner is not None:
+        return (
+            f"    {choice_cmd}\n"
+            "    \\[\n"
+            f"    {math_inner}\n"
+            "    \\]"
+        )
+
+    # 5. General prose option
+    opt_latex = _markdown_block_to_exam_latex(raw)
+    return f"    {choice_cmd} {opt_latex}"
+
+
 def _format_answer_line(qtype: str, correct_letters: list[str], raw_correct_answer: str) -> str:
-    """Format the \\textbf{Answer:} line matching sample_latex_format.tex."""
+    """Format the \\textbf{Answer:} line matching DBMS_QP_May_2026.tex (`\\textbf{Answer:} A`)."""
     qtype_u = qtype.upper()
     if qtype_u in {"MCQ", "MSQ"} and correct_letters:
         if len(correct_letters) == 1:
-            return rf"\textbf{{Answer:}} Option {correct_letters[0]}"
-        if len(correct_letters) == 2:
-            return rf"\textbf{{Answer:}} Options {correct_letters[0]} and {correct_letters[1]}"
-        joined = ", ".join(correct_letters[:-1]) + f" and {correct_letters[-1]}"
-        return rf"\textbf{{Answer:}} Options {joined}"
+            return rf"\textbf{{Answer:}} {correct_letters[0]}"
+        return rf"\textbf{{Answer:}} {', '.join(correct_letters)}"
     cleaned_ans = _escape_latex_prose(raw_correct_answer.strip())
-    return rf"\textbf{{Answer: {cleaned_ans}}}"
+    return rf"\textbf{{Answer:}} {cleaned_ans}"
 
 
 def _format_solution_environment(
@@ -501,25 +671,52 @@ def _format_solution_environment(
     derivation: str,
     distractor_analysis: dict[str, str],
 ) -> str:
-    """Build the \\begin{solution}\\begin{itemize}...\\end{itemize}\\end{solution} block."""
-    items: list[str] = []
+    """Build a clean \\begin{solution}...\\end{solution} block matching DBMS_QP_May_2026.tex
+    (prose paragraphs, \\begin{enumerate} for numbered steps, \\begin{verbatim} for code,
+    and concise option commentary)."""
+    blocks: list[str] = []
 
-    # 1. Include worked derivation steps if present
+    # 1. Convert derivation preserving numbered steps as \begin{enumerate} and paragraphs cleanly
     if derivation and derivation.strip():
         deriv_latex = _markdown_block_to_exam_latex(derivation.strip())
-        # Split derivation into logical bullet paragraphs if it isn't just a short duplicate
-        deriv_paras = [p.strip() for p in re.split(r"\n\s*\n", deriv_latex) if p.strip()]
-        for p_idx, para in enumerate(deriv_paras):
-            # Clean leading markdown bullet '- ' if present
-            para_clean = re.sub(r"^(?:-\s+|\*\s+)", "", para).strip()
-            if p_idx == 0:
-                items.append(rf"    \item \textbf{{Step-by-Step Analysis:}} {para_clean}")
-            else:
-                items.append(rf"    \item {para_clean}")
+        # Convert contiguous numbered lines (1. ..., 2. ...) into \begin{enumerate}...\end{enumerate}
+        out_lines: list[str] = []
+        enum_buf: list[str] = []
+        in_verbatim = False
 
-    # 2. Include per-option breakdown matching sample_latex_format.tex:
-    #    \item \textbf{Option A (Incorrect):} ...
-    #    \item \textbf{Option B (Correct):} ...
+        def _flush_enum() -> None:
+            if not enum_buf:
+                return
+            out_lines.append(r"\begin{enumerate}")
+            for item in enum_buf:
+                out_lines.append(f"    \\item {item}")
+            out_lines.append(r"\end{enumerate}")
+            enum_buf.clear()
+
+        for ln in deriv_latex.splitlines():
+            s = ln.strip()
+            if s.startswith(r"\begin{verbatim}"):
+                _flush_enum()
+                in_verbatim = True
+                out_lines.append(ln)
+                continue
+            if s.startswith(r"\end{verbatim}"):
+                in_verbatim = False
+                out_lines.append(ln)
+                continue
+            if in_verbatim:
+                out_lines.append(ln)
+                continue
+            num_m = re.match(r"^\d+\.\s+(.+)$", s)
+            if num_m:
+                enum_buf.append(num_m.group(1).strip())
+            else:
+                _flush_enum()
+                out_lines.append(ln)
+        _flush_enum()
+        blocks.append("\n".join(out_lines).strip())
+
+    # 2. Concise per-option analysis paragraphs (matching DBMS_QP_May_2026.tex)
     if qtype.upper() in {"MCQ", "MSQ"} and options:
         norm_analysis: dict[str, str] = {}
         for k, v in (distractor_analysis or {}).items():
@@ -529,37 +726,30 @@ def _format_solution_environment(
 
         for idx in range(len(options)):
             letter = chr(ord("A") + idx)
-            is_corr = letter in correct_letters
-            status_label = "Correct" if is_corr else "Incorrect"
             raw_reason = norm_analysis.get(letter, "")
-            # Strip redundant leading "Correct." or "Incorrect." from reason
+            if not raw_reason:
+                continue
             raw_reason = re.sub(
-                r"^(?:Correct|Incorrect)\s*[:.\-\s]*",
+                r"^(?:Option\s+[A-F]\s*[:.\-\s]*|Correct\s*[:.\-\s]*|Incorrect\s*[:.\-\s]*)+",
                 "",
                 raw_reason,
                 flags=re.IGNORECASE,
             ).strip()
-            if not raw_reason:
-                raw_reason = (
-                    "This option satisfies all conditions derived above."
-                    if is_corr
-                    else "This option does not match the derived result."
-                )
-            reason_latex = _markdown_block_to_exam_latex(raw_reason)
-            items.append(
-                rf"    \item \textbf{{Option {letter} ({status_label}):}} {reason_latex}"
-            )
+            if raw_reason:
+                reason_latex = _markdown_block_to_exam_latex(raw_reason)
+                blocks.append(f"Option {letter}: {reason_latex}")
 
-    if not items:
-        items.append(r"    \item Verified per course syllabus and answer key.")
+        if correct_letters:
+            if len(correct_letters) == 1:
+                blocks.append(f"Hence, option {correct_letters[0]} is correct.")
+            else:
+                joined = ", ".join(correct_letters[:-1]) + f" and {correct_letters[-1]}"
+                blocks.append(f"Hence, options {joined} are correct.")
 
-    return (
-        "\\begin{solution}\n"
-        "\\begin{itemize}\n"
-        + "\n".join(items)
-        + "\n\\end{itemize}\n"
-        "\\end{solution}"
-    )
+    if not blocks:
+        blocks.append("Verified per course syllabus and answer key.")
+
+    return "\\begin{solution}\n" + "\n\n".join(blocks) + "\n\\end{solution}"
 
 
 def _parse_qp_and_answers_from_markdown(
@@ -591,15 +781,27 @@ def _parse_qp_and_answers_from_markdown(
         block = qp_text[start:end].strip()
         block = re.sub(r"\n---\s*$", "", block).strip()
 
-        # Extract options at the end of block
-        opt_re = re.compile(r"^(?:\([a-fA-F]\)|[a-fA-F][.)])\s+(.+)$", re.MULTILINE)
+        # Extract options at the end of block (supports `(a)`, `**(a)**`, `A.`, `**A.**`)
+        opt_re = re.compile(
+            r"^(?:\*\*)?(?:\([a-fA-F]\)|[a-fA-F][.)])(?:\*\*)?\s+(.+)$",
+            re.MULTILINE,
+        )
         opt_matches = list(opt_re.finditer(block))
         options: list[str] = []
         stem_body = block
         if qtype in {"MCQ", "MSQ"} and opt_matches:
             first_opt_start = opt_matches[0].start()
             stem_body = block[:first_opt_start].strip()
-            options = [om.group(1).strip() for om in opt_matches]
+            for o_idx, om in enumerate(opt_matches):
+                opt_end = (
+                    opt_matches[o_idx + 1].start()
+                    if o_idx + 1 < len(opt_matches)
+                    else len(block)
+                )
+                first_line = om.group(1).strip()
+                tail = block[om.end() : opt_end].strip()
+                combined_opt = f"{first_line}\n{tail}".strip() if tail else first_line
+                options.append(combined_opt)
 
         questions.append(
             {
@@ -738,11 +940,28 @@ def render_combined_exam_latex(
     elif not solutions_by_qnum and ans_md_path.exists() and qp_md_path.exists():
         _, solutions_by_qnum = _parse_qp_and_answers_from_markdown(qp_md_path, ans_md_path)
 
+    skill = None
     try:
         skill = load_subject_skill(subject)
         subject_display = skill.display_name
     except Exception:
         subject_display = subject.upper()
+
+    fmt = skill.output_formats if skill is not None else None
+    latex_course_header = (
+        (fmt.latex_course_header or "").strip() if fmt is not None else ""
+    ) or subject_display
+    latex_author_tag = (fmt.latex_author_tag or "").strip() if fmt is not None else ""
+    latex_choice_style = (
+        fmt.latex_choice_style if fmt is not None else "choice_with_answer"
+    )
+    latex_use_newpage = fmt.latex_use_newpage if fmt is not None else True
+    latex_extra_preamble = (
+        (fmt.latex_extra_preamble or "").strip() if fmt is not None else ""
+    )
+    latex_template_file = (
+        (fmt.latex_template_file or "").strip() if fmt is not None else ""
+    )
 
     questions = qp_data.get("questions", [])
     total_marks = qp_data.get("total_marks") or sum(
@@ -757,29 +976,39 @@ def render_combined_exam_latex(
     _EXAM_PREAMBLE_PATH = (
         Path(__file__).resolve().parent.parent / "templates" / "latex" / "exam_preamble.tex"
     )
+    template_path = _EXAM_PREAMBLE_PATH
+    if latex_template_file:
+        try:
+            custom_tpl = _resolve_under_dir(fs.subject_dir(subject), latex_template_file)
+            if custom_tpl.exists() and custom_tpl.is_file():
+                template_path = custom_tpl
+        except ValueError:
+            pass
+
     preamble = (
-        _EXAM_PREAMBLE_PATH.read_text(encoding="utf-8")
-        .replace("__SUBJECT_DISPLAY__", _escape_latex_prose(subject_display))
+        template_path.read_text(encoding="utf-8")
+        .replace("__SUBJECT_DISPLAY__", _escape_latex_prose(latex_course_header))
         .replace("__PAPER_TITLE__", _escape_latex_prose(paper_title))
         .replace("__TOTAL_MARKS__", str(total_marks))
     )
+    if latex_extra_preamble and r"\begin{document}" in preamble:
+        preamble = preamble.replace(
+            r"\begin{document}",
+            f"{latex_extra_preamble}\n\n\\begin{{document}}",
+            1,
+        )
 
     question_blocks: list[str] = []
-    for q in questions:
+    for q_idx, q in enumerate(questions):
         qnum = int(q.get("question_number", 0))
         qtype = str(q.get("question_type") or "MCQ").upper()
         marks = int(q.get("marks") or 1)
-        week = q.get("week")
-        if week is None and q.get("question_code"):
-            wm = re.search(r"W(\d+)", str(q.get("question_code")), re.IGNORECASE)
-            if wm:
-                week = int(wm.group(1))
 
-        point_word = "point" if marks == 1 else "points"
-        if week is not None:
-            hfill_tag = f"[Week {week}: {qtype}: {marks} {point_word}]"
+        mark_word = "Mark" if marks == 1 else "Marks"
+        if latex_author_tag:
+            hfill_tag = f"[{latex_author_tag}: {qtype}: {marks} {mark_word}]"
         else:
-            hfill_tag = f"[{qtype}: {marks} {point_word}]"
+            hfill_tag = f"[{qtype}: {marks} {mark_word}]"
 
         # Combine comprehension_stem, diagram_markdown, and stem
         stem_segments: list[str] = []
@@ -791,22 +1020,21 @@ def render_combined_exam_latex(
             stem_segments.append(str(q["stem"]).strip())
 
         full_stem_md = "\n\n".join(stem_segments).strip()
-        # Split first paragraph vs rest so \hfill [...] sits cleanly on the \question line
-        stem_paras = re.split(r"\n\s*\n", full_stem_md, maxsplit=1)
-        first_para_latex = _markdown_block_to_exam_latex(stem_paras[0]) if stem_paras else ""
-        rest_stem_latex = (
-            _markdown_block_to_exam_latex(stem_paras[1])
-            if len(stem_paras) > 1 and stem_paras[1].strip()
-            else ""
-        )
+        stem_latex = _markdown_block_to_exam_latex(full_stem_md)
 
-        q_lines: list[str] = [
-            "%***************************************************",
-            f"\\question {first_para_latex} \\hfill {hfill_tag}",
-        ]
-        if rest_stem_latex:
-            q_lines.append("")
-            q_lines.append(rest_stem_latex)
+        q_lines: list[str] = []
+        if q_idx == 0:
+            q_lines.append("%***************************************************")
+        else:
+            q_lines.append("%*****************************************************")
+            if latex_use_newpage:
+                q_lines.append("")
+                q_lines.append("\\newpage")
+        q_lines.append("\\question")
+        if stem_latex:
+            q_lines.append(stem_latex)
+        q_lines.append("")
+        q_lines.append(f"\\hfill{hfill_tag}")
 
         raw_options = [strip_option_prefix(str(opt)) for opt in (q.get("options") or [])]
         sol = solutions_by_qnum.get(qnum, {})
@@ -816,15 +1044,20 @@ def render_combined_exam_latex(
         if qtype in {"MCQ", "MSQ"} and raw_options:
             q_lines.append("")
             q_lines.append("\\begin{checkboxes}")
+            q_lines.append("")
             for idx, opt_text in enumerate(raw_options):
                 letter = chr(ord("A") + idx)
-                opt_latex = _markdown_block_to_exam_latex(opt_text)
-                choice_cmd = "\\CorrectChoice" if letter in correct_letters else "\\choice"
-                q_lines.append(f"    {choice_cmd} {opt_latex}")
+                choice_cmd = (
+                    "\\CorrectChoice"
+                    if (latex_choice_style == "correct_choice" and letter in correct_letters)
+                    else "\\choice"
+                )
+                q_lines.append(_format_choice_body(opt_text, choice_cmd=choice_cmd))
+                q_lines.append("")
             q_lines.append("\\end{checkboxes}")
         else:
             # NAT / short answer question
-            if "\\underline" not in first_para_latex and "\\underline" not in rest_stem_latex:
+            if "\\underline" not in stem_latex:
                 q_lines.append("")
                 q_lines.append("Answer: \\underline{\\hspace{2cm}}")
 
@@ -840,8 +1073,6 @@ def render_combined_exam_latex(
                 distractor_analysis=sol.get("distractor_analysis") or {},
             )
         )
-        q_lines.append("")
-        q_lines.append("\\newpage")
         question_blocks.append("\n".join(q_lines))
 
     postamble = (

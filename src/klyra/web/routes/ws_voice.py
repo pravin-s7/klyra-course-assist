@@ -92,11 +92,20 @@ async def _run_voice_session(
     async def on_tool_log(name: str, text: str):
         await safe_send_json({"type": "tool_log", "tool": name, "text": text})
 
-    executor = ToolExecutor(on_log_callback=on_tool_log, allowed_subjects=allowed_subjects)
+    executor = ToolExecutor(
+        on_log_callback=on_tool_log,
+        allowed_subjects=allowed_subjects,
+        user=user,
+    )
+    if orchestrator is not None and not getattr(orchestrator, "_user_id", None) and user is not None:
+        orchestrator._user_id = getattr(user, "id", None)
 
     from klyra.chat.guardrails import build_subject_guardrail_instruction
 
-    sys_inst = SYSTEM_INSTRUCTION + build_subject_guardrail_instruction(allowed_subjects)
+    guardrail_inst = await asyncio.to_thread(
+        build_subject_guardrail_instruction, allowed_subjects
+    )
+    sys_inst = SYSTEM_INSTRUCTION + guardrail_inst
     history_lines: list[str] = []
     if orchestrator and hasattr(orchestrator, "_history") and orchestrator._history:
         for msg in orchestrator._history[-20:]:
@@ -139,7 +148,7 @@ async def _run_voice_session(
         ],
     )
     loop = asyncio.get_running_loop()
-    if not hasattr(loop, "_ipv4_patched"):
+    if os.environ.get("KLYRA_FORCE_IPV4", "1") != "0" and not hasattr(loop, "_ipv4_patched"):
         orig_getaddrinfo = loop.getaddrinfo
 
         async def _ipv4_getaddrinfo(*args, **kwargs):
@@ -342,7 +351,7 @@ async def _run_voice_session(
                             await safe_send_json(turn_event)
 
                             if session_id:
-                                sync_save()
+                                await asyncio.to_thread(sync_save)
 
                 if not had_responses:
                     break

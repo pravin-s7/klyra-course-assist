@@ -6,6 +6,7 @@ structured entries, search) so agents never hand-roll vector-store access.
 """
 from __future__ import annotations
 
+import uuid
 from typing import Type
 
 from crewai.tools import BaseTool
@@ -137,8 +138,8 @@ class ListSourceFilesTool(BaseTool):
             else:
                 lines.append("No PYQ files indexed.")
             return "\n".join(lines)
-        finally:
-            vector_store.close_client()
+        except Exception as exc:
+            return f"Error listing source files: {exc}"
 
 
 class FetchParsedChunksInput(BaseModel):
@@ -276,8 +277,15 @@ class WriteSyllabusEntriesTool(BaseTool):
         chunks = []
         for entry in entries:
             entry = entry if isinstance(entry, dict) else entry.model_dump()
+            det_id = str(
+                uuid.uuid5(
+                    uuid.NAMESPACE_URL,
+                    f"{subject}::{entry['week']}::{entry['source_file']}::{entry['concept']}",
+                )
+            )
             chunks.append(
                 {
+                    "id": det_id,
                     "text": entry["concept"],
                     "metadata": {
                         "subject": subject,

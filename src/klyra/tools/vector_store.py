@@ -304,8 +304,12 @@ def reciprocal_rank_fusion(
     return fused
 
 
+_ATEXIT_REGISTERED = False
+
+
 @lru_cache(maxsize=1)
 def get_client() -> QdrantClient:
+    global _ATEXIT_REGISTERED
     url = os.environ.get("QDRANT_URL")
     if url:
         client = QdrantClient(url=url)
@@ -315,25 +319,20 @@ def get_client() -> QdrantClient:
         try:
             client = QdrantClient(path=qdrant_dir)
         except RuntimeError as exc:
-            if "already accessed by another instance" not in str(exc):
-                raise
-            # A stale or suspended process may be holding the old .lock inode.
-            # Unlink the stale .lock entry so a fresh lock inode can be acquired.
-            lock_path = os.path.join(qdrant_dir, ".lock")
-            try:
-                if os.path.exists(lock_path):
-                    os.unlink(lock_path)
-            except OSError:
-                pass
-            client = QdrantClient(path=qdrant_dir)
+            if "already accessed by another instance" in str(exc):
+                raise RuntimeError(
+                    f"Local Qdrant directory '{qdrant_dir}' is already locked by another "
+                    "running process. Stop the other Klyra process or set QDRANT_URL "
+                    "(e.g. http://localhost:6333) for concurrent access."
+                ) from exc
+            raise
 
-    def _close_client():
-        try:
-            client.close()
-        except Exception:
-            pass
+    if not _ATEXIT_REGISTERED:
+        def _close_cached_client() -> None:
+            close_client()
 
-    atexit.register(_close_client)
+        atexit.register(_close_cached_client)
+        _ATEXIT_REGISTERED = True
     return client
 
 
@@ -559,6 +558,37 @@ def _collection_vector_size(client: QdrantClient, name: str) -> int | None:
     return None
 
 
+def _scroll_all(
+    client: QdrantClient,
+    collection_name: str,
+    *,
+    scroll_filter: Filter | None = None,
+    max_records: int = 10000,
+    page_size: int = 500,
+) -> list[Any]:
+    """Paginate through `client.scroll` up to `max_records` without silent truncation."""
+    collected: list[Any] = []
+    offset: Any = None
+    while len(collected) < max_records:
+        batch_limit = min(page_size, max_records - len(collected))
+        kwargs: dict[str, Any] = {
+            "collection_name": collection_name,
+            "scroll_filter": scroll_filter,
+            "limit": batch_limit,
+            "with_payload": True,
+        }
+        if offset is not None:
+            kwargs["offset"] = offset
+        records, next_offset = client.scroll(**kwargs)
+        if not records:
+            break
+        collected.extend(records)
+        if next_offset is None:
+            break
+        offset = next_offset
+    return collected
+
+
 def get_or_create_collection(name: str, vector_size: int | None = None):
     client = get_client()
     if not client.collection_exists(name):
@@ -576,40 +606,38 @@ def get_or_create_collection(name: str, vector_size: int | None = None):
         existing_size = _collection_vector_size(client, name)
         if existing_size is not None and existing_size != vector_size:
             # Collection was created under a different embedding model dimension;
-            # preserve existing documents and re-create with the new vector_size.
-            existing_records: list[ Any ] = []
+            # compute new embeddings BEFORE deleting the old collection so a transient
+            # embedding failure never destroys existing indexed documents.
+            existing_records: list[Any] = []
             try:
-                existing_records, _ = client.scroll(
-                    collection_name=name,
-                    limit=10000,
-                    with_payload=True,
-                )
+                existing_records = _scroll_all(client, name, max_records=50000)
             except Exception:
                 existing_records = []
+
+            migrated_points: list[PointStruct] = []
+            if existing_records:
+                emb_fn = get_embedding_function()
+                docs_to_reembed = [
+                    str((rec.payload or {}).get("_document") or " ")
+                    for rec in existing_records
+                ]
+                re_embeddings = call_with_retry(lambda: emb_fn(docs_to_reembed))
+                migrated_points = [
+                    PointStruct(
+                        id=rec.id,
+                        vector=vec,
+                        payload=rec.payload or {},
+                    )
+                    for rec, vec in zip(existing_records, re_embeddings)
+                ]
+
             client.delete_collection(collection_name=name)
             client.create_collection(
                 collection_name=name,
                 vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
             )
-            if existing_records:
-                try:
-                    emb_fn = get_embedding_function()
-                    docs_to_reembed = [
-                        str((rec.payload or {}).get("_document") or " ")
-                        for rec in existing_records
-                    ]
-                    re_embeddings = call_with_retry(lambda: emb_fn(docs_to_reembed))
-                    migrated_points = [
-                        PointStruct(
-                            id=rec.id,
-                            vector=vec,
-                            payload=rec.payload or {},
-                        )
-                        for rec, vec in zip(existing_records, re_embeddings)
-                    ]
-                    client.upsert(collection_name=name, points=migrated_points)
-                except Exception:
-                    pass
+            if migrated_points:
+                client.upsert(collection_name=name, points=migrated_points)
     return name
 
 
@@ -1075,11 +1103,11 @@ def list_distinct_metadata_values(collection_name: str, field: str, where: dict 
     inferred_subject = extract_subject_from_collection(collection_name)
     query_filter = _build_filter(where)
 
-    records, _ = client.scroll(
-        collection_name=collection_name,
+    records = _scroll_all(
+        client,
+        collection_name,
         scroll_filter=query_filter,
-        limit=10000,
-        with_payload=True,
+        max_records=50000,
     )
 
     values = set()

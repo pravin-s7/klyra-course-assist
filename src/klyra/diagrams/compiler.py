@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -55,10 +56,31 @@ _DIRECTED_EDGE_PAIR_RE = re.compile(
     r"\(([A-Za-z0-9_.]+)\)"
 )
 _CODE_FENCE_RE = re.compile(r"```(?:latex|tex|tikz)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_DANGEROUS_TEX_RE = re.compile(
+    r"\\(?:"
+    r"write18|immediate|openin|openout|closein|closeout|read|write|newwrite|newread"
+    r"|input|include|includeonly|verbatiminput|lstinputlisting|import|subimport"
+    r"|catcode|csname|endcsname|makeatletter|CatchFileDef"
+    r")\b",
+    re.IGNORECASE,
+)
 
 
 class LatexNotAvailableError(RuntimeError):
     """Raised when no LaTeX distribution (pdflatex) is on PATH."""
+
+
+def _validate_safe_tex(tex_body: str) -> None:
+    """Reject TeX file-I/O, shell-escape, and catcode-bypass primitives."""
+    m = _DANGEROUS_TEX_RE.search(tex_body or "")
+    if m:
+        raise ValueError(
+            f"Disallowed LaTeX command '{m.group(0)}' detected in diagram source."
+        )
+    if "^^" in (tex_body or ""):
+        raise ValueError(
+            "Disallowed TeX hex character-escape sequence ('^^') detected in diagram source."
+        )
 
 
 def _pdflatex_path() -> str | None:
@@ -474,15 +496,30 @@ def render_latex_to_png(body: str, preamble: str = DEFAULT_PREAMBLE, dpi: int = 
         )
 
     clean_body = _strip_code_fences(body)
+    _validate_safe_tex(clean_body)
     tex_source = f"{preamble}\n\\begin{{document}}\n{clean_body}\n\\end{{document}}\n"
+
+    safe_env = {
+        **os.environ,
+        "openin_any": "p",
+        "openout_any": "p",
+        "shell_escape": "f",
+    }
 
     with tempfile.TemporaryDirectory() as tmp:
         tex_file = Path(tmp) / "diagram.tex"
-        tex_file.write_text(tex_source)
+        tex_file.write_text(tex_source, encoding="utf-8")
 
         result = subprocess.run(
-            [pdflatex, "-interaction=nonstopmode", "-halt-on-error", "diagram.tex"],
+            [
+                pdflatex,
+                "-no-shell-escape",
+                "-interaction=nonstopmode",
+                "-halt-on-error",
+                "diagram.tex",
+            ],
             cwd=tmp,
+            env=safe_env,
             capture_output=True,
             timeout=60,
             text=True,

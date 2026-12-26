@@ -17,9 +17,12 @@ Config (see .env.example):
 """
 from __future__ import annotations
 
+import hmac
+import html
 import logging
 import os
 import secrets
+from urllib.parse import urlencode
 
 import httpx
 from fastapi import APIRouter, Request
@@ -82,24 +85,31 @@ def google_login(request: Request):
         )
 
     state = secrets.token_urlsafe(32)
-    params = (
-        f"client_id={_client_id()}"
-        f"&redirect_uri={_redirect_uri(request)}"
-        "&response_type=code"
-        "&scope=openid%20email%20profile"
-        f"&state={state}"
-        "&prompt=select_account"
+    params = urlencode(
+        {
+            "client_id": _client_id(),
+            "redirect_uri": _redirect_uri(request),
+            "response_type": "code",
+            "scope": "openid email profile",
+            "state": state,
+            "prompt": "select_account",
+        }
     )
     response = RedirectResponse(f"{_AUTH_ENDPOINT}?{params}", status_code=302)
     response.set_cookie(
-        STATE_COOKIE, state, httponly=True, samesite="lax", max_age=STATE_TTL_SECONDS
+        STATE_COOKIE,
+        state,
+        httponly=True,
+        secure=(request.url.scheme == "https"),
+        samesite="lax",
+        max_age=STATE_TTL_SECONDS,
     )
     return response
 
 
 def _error_page(message: str, status_code: int = 400):
     return HTMLResponse(
-        f"<h3>Google login failed</h3><p>{message}</p>"
+        f"<h3>Google login failed</h3><p>{html.escape(message)}</p>"
         '<p><a href="/">Back to login</a></p>',
         status_code=status_code,
     )
@@ -112,7 +122,7 @@ def google_callback(request: Request, code: str | None = None, state: str | None
 
     # CSRF check: state must match the cookie we set on /login
     cookie_state = request.cookies.get(STATE_COOKIE)
-    if not state or not cookie_state or state != cookie_state:
+    if not state or not cookie_state or not hmac.compare_digest(state, cookie_state):
         return _error_page("Invalid or expired OAuth state. Please try again.")
     if not code:
         return _error_page("Google did not return an authorization code.")
@@ -145,11 +155,12 @@ def google_callback(request: Request, code: str | None = None, state: str | None
         logger.warning("Google OAuth exchange failed: %s", exc)
         return _error_page("Could not verify your Google account. Please try again.")
 
-    email = (info.get("email") or "").lower()
+    email = (info.get("email") or "").strip().lower()
     if not email or not info.get("email_verified", False):
         return _error_page("Your Google account has no verified email address.")
 
-    user = repo.get_user_by_username(email)
+    full_name = (info.get("name") or "").strip() or None
+    user = repo.get_user_by_username(email) or repo.get_user_by_email(email)
     if user is None:
         if not _auto_provision():
             return _error_page(
@@ -163,18 +174,30 @@ def google_callback(request: Request, code: str | None = None, state: str | None
             password_hash=hash_password(secrets.token_urlsafe(32)),
             role="instructor",
             courses=[],
+            full_name=full_name,
+            email=email,
         )
         logger.info("Auto-provisioned Google user %s (instructor, no courses)", email)
+    else:
+        backfill: dict[str, str] = {}
+        if not user.email:
+            backfill["email"] = email
+        if not user.full_name and full_name:
+            backfill["full_name"] = full_name
+        if backfill:
+            user = repo.update_user(user.id, **backfill) or user
 
+    is_https = request.url.scheme == "https"
     response = RedirectResponse("/", status_code=302)
     response.set_cookie(
         SESSION_COOKIE,
         encode_session_token(user.id),
         httponly=True,
+        secure=is_https,
         samesite="lax",
         max_age=60 * 60 * 24 * 7,
     )
-    response.delete_cookie(STATE_COOKIE)
+    response.delete_cookie(STATE_COOKIE, httponly=True, secure=is_https, samesite="lax")
     return response
 
 

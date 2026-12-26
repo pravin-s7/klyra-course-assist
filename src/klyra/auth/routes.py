@@ -12,8 +12,12 @@ Mounted by klyra.web.server:
 from __future__ import annotations
 
 import logging
+import os
+import threading
+import time
+from collections import defaultdict, deque
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from klyra.auth.dependencies import get_current_user, require_admin
@@ -63,16 +67,58 @@ def _user_payload(user) -> dict:
     }
 
 
+_LOGIN_WINDOW_S = 60.0
+_login_failures: dict[str, deque[float]] = defaultdict(deque)
+_login_lock = threading.Lock()
+
+
+def _check_login_rate_limit(client_ip: str) -> None:
+    limit = int(os.environ.get("KLYRA_LOGIN_MAX_FAILURES_PER_MIN", "10"))
+    if limit <= 0:
+        return
+    now = time.monotonic()
+    with _login_lock:
+        bucket = _login_failures[client_ip]
+        while bucket and now - bucket[0] > _LOGIN_WINDOW_S:
+            bucket.popleft()
+        if len(bucket) >= limit:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed login attempts; please wait a minute and try again.",
+            )
+
+
+def _record_login_failure(client_ip: str) -> None:
+    now = time.monotonic()
+    with _login_lock:
+        bucket = _login_failures[client_ip]
+        bucket.append(now)
+        if len(_login_failures) > 1000:
+            stale = [ip for ip, b in _login_failures.items() if not b or now - b[-1] > _LOGIN_WINDOW_S]
+            for ip in stale:
+                _login_failures.pop(ip, None)
+
+
+def _clear_login_failures(client_ip: str) -> None:
+    with _login_lock:
+        _login_failures.pop(client_ip, None)
+
+
 @router.post("/api/auth/login")
-def login(req: LoginRequest, response: Response):
+def login(req: LoginRequest, request: Request, response: Response):
+    client_ip = request.client.host if request.client else "unknown"
+    _check_login_rate_limit(client_ip)
     user = repo.get_user_by_username(req.username)
     if user is None or not verify_password(req.password, user.password_hash):
+        _record_login_failure(client_ip)
         logger.warning("Failed login attempt for username='%s'", req.username)
         raise HTTPException(status_code=401, detail="Invalid username or password")
+    _clear_login_failures(client_ip)
     response.set_cookie(
         SESSION_COOKIE,
         encode_session_token(user.id),
         httponly=True,
+        secure=(request.url.scheme == "https"),
         samesite="lax",
         max_age=60 * 60 * 24 * 7,
     )
@@ -81,8 +127,13 @@ def login(req: LoginRequest, response: Response):
 
 
 @router.post("/api/auth/logout")
-def logout(response: Response):
-    response.delete_cookie(SESSION_COOKIE)
+def logout(request: Request, response: Response):
+    response.delete_cookie(
+        SESSION_COOKIE,
+        httponly=True,
+        secure=(request.url.scheme == "https"),
+        samesite="lax",
+    )
     return {"status": "ok"}
 
 

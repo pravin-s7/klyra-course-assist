@@ -13,10 +13,6 @@ def run_teaching_material(
     concepts: str | None = None,
     notes: str | None = None,
 ) -> Any:
-    import os
-
-    os.environ["CREWAI_STORAGE_DIR"] = f".db/{subject}"
-
     from klyra.crews.teaching_material_crew.teaching_material_crew import TeachingMaterialCrew
     from klyra.services.skill_service import build_skill_prompt_inputs
     from klyra.utils import fs
@@ -27,16 +23,25 @@ def run_teaching_material(
     if not fs.subject_dir(subject).exists():
         raise ValueError(f"Subject '{subject}' does not exist in docs/. Please run ingest first.")
 
-    (fs.generated_dir(subject) / "teaching").mkdir(parents=True, exist_ok=True)
+    teaching_dir = fs.generated_dir(subject) / "teaching"
+    teaching_dir.mkdir(parents=True, exist_ok=True)
+    slug = fs.slugify(session_name)
+    for rev_stem in (
+        f"{slug}-teaching-material-revised",
+        f"{slug}-teaching-answers-revised",
+    ):
+        for ext in (".md", ".json"):
+            (teaching_dir / f"{rev_stem}{ext}").unlink(missing_ok=True)
     inputs = {
         "subject": subject,
-        "session_name": fs.slugify(session_name),
+        "session_name": slug,
         "syllabus_scope": parse_week_scope(scope),
         "concepts": concepts or "any",
         "notes": notes or "(none - use your judgement on structure and depth)",
         **build_skill_prompt_inputs(subject),
     }
-    return TeachingMaterialCrew().crew().kickoff(inputs=inputs)
+    with fs.crewai_storage_context(f".db/{subject}"):
+        return TeachingMaterialCrew().crew().kickoff(inputs=inputs)
 
 
 def run_teaching_revision(subject: str, session_name: str, notes: str) -> Any:

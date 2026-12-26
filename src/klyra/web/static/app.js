@@ -656,11 +656,11 @@ function addMessage(role, text, timestamp = null, attachments = null) {
         if (text && String(text).trim()) {
             const textWrap = document.createElement('div');
             textWrap.className = 'message-text-body';
-            textWrap.innerHTML = renderMarkdown(text);
+            safeSetMarkdown(textWrap, text);
             bubble.appendChild(textWrap);
         }
     } else {
-        bubble.innerHTML = renderMarkdown(text);
+        safeSetMarkdown(bubble, text);
     }
     if (window.MathJax && window.MathJax.typesetPromise) {
         MathJax.typesetPromise([bubble]).catch(err => console.log(err));
@@ -699,9 +699,13 @@ function addMessage(role, text, timestamp = null, attachments = null) {
     return bubble;
 }
 
+function _safeDomToken(val) {
+    return String(val || 'tool').replace(/[^A-Za-z0-9_-]/g, '_');
+}
+
 function updateMessageContent(bubbleEl, text, streaming = false) {
     if (bubbleEl) {
-        bubbleEl.innerHTML = renderMarkdown(text);
+        safeSetMarkdown(bubbleEl, text);
         if (!streaming && window.MathJax && window.MathJax.typesetPromise) {
             MathJax.typesetPromise([bubbleEl]).catch(err => console.log(err));
         }
@@ -709,17 +713,19 @@ function updateMessageContent(bubbleEl, text, streaming = false) {
 }
 
 function addToolStatus(toolName, status, counter = 1) {
+    const safeId = _safeDomToken(toolName);
+    const safeName = escapeHtml(toolName);
     const div = document.createElement('div');
     div.className = 'tool-status';
-    div.id = `tool-${toolName}-${counter}`;
+    div.id = `tool-${safeId}-${counter}`;
     const spinnerSvg = `<svg class="spin-icon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:6px;"><line x1="12" y1="2" x2="12" y2="6"></line><line x1="12" y1="18" x2="12" y2="22"></line><line x1="4.93" y1="4.93" x2="7.76" y2="7.76"></line><line x1="16.24" y1="16.24" x2="19.07" y2="19.07"></line><line x1="2" y1="12" x2="6" y2="12"></line><line x1="18" y1="12" x2="22" y2="12"></line><line x1="4.93" y1="19.07" x2="7.76" y2="16.24"></line><line x1="16.24" y1="7.76" x2="19.07" y2="4.93"></line></svg>`;
     div.innerHTML = `
         <details class="tool-logs-details">
             <summary class="klyra-tool-active" style="display: flex; align-items: center; cursor: pointer;">
                 ${spinnerSvg}
-                <span>Executing <strong>${toolName}</strong>... </span>
+                <span>Executing <strong>${safeName}</strong>... </span>
             </summary>
-            <pre class="tool-terminal-log" id="logs-${toolName}-${counter}"></pre>
+            <pre class="tool-terminal-log" id="logs-${safeId}-${counter}"></pre>
         </details>
     `;
     messages.appendChild(div);
@@ -730,7 +736,8 @@ function stripAnsi(text) {
 }
 
 function appendToolLog(toolName, text, counter = 1) {
-    const logEl = document.getElementById(`logs-${toolName}-${counter}`);
+    const safeId = _safeDomToken(toolName);
+    const logEl = document.getElementById(`logs-${safeId}-${counter}`);
     if (logEl) {
         logEl.textContent += stripAnsi(text);
         logEl.scrollTop = logEl.scrollHeight;
@@ -738,16 +745,23 @@ function appendToolLog(toolName, text, counter = 1) {
 }
 
 function updateToolStatus(toolName, status, counter = 1, extraMessage = '', autoRemoveMs = 0) {
-    const el = document.getElementById(`tool-${toolName}-${counter}`);
+    const safeId = _safeDomToken(toolName);
+    const safeName = escapeHtml(toolName);
+    const safeExtra = escapeHtml(extraMessage);
+    const el = document.getElementById(`tool-${safeId}-${counter}`);
     if (el) {
         if (status === 'pending') {
             const summaryEl = el.querySelector('summary');
             if (summaryEl) {
                 let extraSpan = summaryEl.querySelector('.extra-message');
                 if (extraSpan) {
-                    extraSpan.innerHTML = `— ${extraMessage}`;
+                    extraSpan.textContent = `— ${extraMessage}`;
                 } else {
-                    summaryEl.innerHTML += `<span class="extra-message" style="font-size: 14px; margin-left: 4px;">— ${extraMessage}</span>`;
+                    extraSpan = document.createElement('span');
+                    extraSpan.className = 'extra-message';
+                    extraSpan.style.cssText = 'font-size: 14px; margin-left: 4px;';
+                    extraSpan.textContent = `— ${extraMessage}`;
+                    summaryEl.appendChild(extraSpan);
                 }
             }
             return;
@@ -763,8 +777,8 @@ function updateToolStatus(toolName, status, counter = 1, extraMessage = '', auto
             summaryEl.className = status === 'success' ? 'klyra-tool-done' : 'klyra-tool-error';
             let label = status === 'success' ? 'completed' : 'failed';
             
-            let extra = extraMessage ? `<span class="extra-message" style="font-size: 14px; margin-left: 4px;">— ${extraMessage}</span>` : '';
-            summaryEl.innerHTML = `${iconSvg} <span><strong>${toolName}</strong> ${label}</span> ${extra} <span style="margin-left: 8px; font-size: 12px; opacity: 0.7;">(click to expand logs)</span>`;
+            let extra = extraMessage ? `<span class="extra-message" style="font-size: 14px; margin-left: 4px;">— ${safeExtra}</span>` : '';
+            summaryEl.innerHTML = `${iconSvg} <span><strong>${safeName}</strong> ${label}</span> ${extra} <span style="margin-left: 8px; font-size: 12px; opacity: 0.7;">(click to expand logs)</span>`;
         }
 
         if (autoRemoveMs > 0 && status === 'success') {
@@ -809,25 +823,30 @@ function addFileCard(name, url, fileType) {
     const newTabSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>`;
     const downloadSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>`;
 
-    const downloadHref = url.startsWith('/api/download/') ? url : `${url}?download=true`;
+    const safeUrl = /^(?:javascript|vbscript|data):/i.test(String(url || '').trim()) ? '#' : String(url || '#');
+    const isSafeZipBundle = safeUrl.startsWith('/api/download/') || ext === '.zip';
+    const safeNewTabHref = (!isSafeZipBundle && safeUrl.startsWith('/files/'))
+        ? `/preview/${safeUrl.slice('/files/'.length)}`
+        : safeUrl;
+    const downloadHref = safeUrl.startsWith('/api/download/') ? safeUrl : `${safeUrl}?download=true`;
     div.innerHTML = `
         <div class="file-card-row" style="display: flex; align-items: center; justify-content: space-between; width: 100%;">
             <div style="display: flex; align-items: center; gap: 12px; cursor: default;">
                 <span class="file-icon" style="display:flex; align-items:center; color: var(--text-muted);">${icon}</span>
                 <div class="file-info">
-                    <a href="${isZipBundle ? downloadHref : newTabPreviewHref}" ${isZipBundle ? `download="${escapeHtml(name)}"` : 'target="_blank" rel="noopener"'} class="file-name" style="color: inherit; text-decoration: none;" title="${isZipBundle ? 'Download ZIP' : 'Preview in new tab'}">${escapeHtml(name)}</a>
-                    <span class="file-type">${ext.replace('.', '')}</span>
+                    <a href="${escapeHtml(isSafeZipBundle ? downloadHref : safeNewTabHref)}" ${isSafeZipBundle ? `download="${escapeHtml(name)}"` : 'target="_blank" rel="noopener noreferrer"'} class="file-name" style="color: inherit; text-decoration: none;" title="${isSafeZipBundle ? 'Download ZIP' : 'Preview in new tab'}">${escapeHtml(name)}</a>
+                    <span class="file-type">${escapeHtml(ext.replace('.', ''))}</span>
                 </div>
             </div>
             <div class="file-card-actions">
                 ${canPreview ? `<a href="#" class="preview-link" title="${isImage ? 'Toggle Inline Image' : 'Inline Preview'}" style="display:flex; align-items:center;">${eyeSvg}</a>` : ''}
-                ${!isZipBundle ? `<a href="${newTabPreviewHref}" target="_blank" rel="noopener" title="Preview in new tab" style="display:flex; align-items:center;">${newTabSvg}</a>` : ''}
-                <a href="${downloadHref}" download="${escapeHtml(name)}" title="Download" style="display:flex; align-items:center;">${downloadSvg}</a>
+                ${!isSafeZipBundle ? `<a href="${escapeHtml(safeNewTabHref)}" target="_blank" rel="noopener noreferrer" title="Preview in new tab" style="display:flex; align-items:center;">${newTabSvg}</a>` : ''}
+                <a href="${escapeHtml(downloadHref)}" download="${escapeHtml(name)}" title="Download" style="display:flex; align-items:center;">${downloadSvg}</a>
             </div>
         </div>
         ${isImage ? `
         <div class="file-card-image-preview">
-            <img src="${url}" alt="${escapeHtml(name)}" loading="lazy" title="Click to enlarge" />
+            <img src="${escapeHtml(safeUrl)}" alt="${escapeHtml(name)}" loading="lazy" title="Click to enlarge" />
         </div>
         ` : ''}
     `;
@@ -885,10 +904,10 @@ function addDocPreview(filename, content, insertAfterEl = null, fileUrl = '') {
         const renderView = () => {
             if (showingRaw) {
                 contentEl.classList.remove('markdown-rendered');
-                contentEl.innerHTML = escapeHtml(content);
+                contentEl.textContent = content;
             } else {
                 contentEl.classList.add('markdown-rendered');
-                contentEl.innerHTML = renderMarkdown(content, fileUrl);
+                safeSetMarkdown(contentEl, content, fileUrl);
                 if (window.MathJax && window.MathJax.typesetPromise) {
                     MathJax.typesetPromise([contentEl]).catch(err => console.log(err));
                 }
@@ -904,7 +923,7 @@ function addDocPreview(filename, content, insertAfterEl = null, fileUrl = '') {
             });
         }
     } else {
-        contentEl.innerHTML = escapeHtml(content);
+        contentEl.textContent = content;
     }
 
     if (insertAfterEl && insertAfterEl.parentNode) {

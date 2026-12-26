@@ -295,6 +295,8 @@ def verify_on_disk_qp(
                 flag = (sol.ambiguity_flag or "").strip()
                 if flag and flag.lower() not in {"none", "n/a", "no", "null", "ok"}:
                     issues.append(f"Q{sol.question_number} solver ambiguity flag: {flag}")
+                if not (sol.correct_answer or "").strip():
+                    issues.append(f"Q{sol.question_number} has an empty correct_answer in the answer key.")
         except Exception as exc:
             issues.append(f"Invalid answer-key JSON ({ak_json.name}): {exc}")
 
@@ -406,7 +408,18 @@ def run_generation(
         raise GenerationInputError(f"Subject '{subject}' does not exist in docs/. Please run ingest first.")
 
     slug = fs.slugify(qp_name)
-    fs.generated_dir(subject).mkdir(parents=True, exist_ok=True)
+    gen_dir = fs.generated_dir(subject)
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    # Remove any stale `-revised.{md,json}` sidecars left over from an earlier run
+    # under the same `qp_name` so `verify_on_disk_qp` evaluates the fresh paper.
+    for rev_stem in (
+        f"{slug}-qp-revised",
+        f"{slug}-answer-key-revised",
+        f"{slug}-discrepancy-report-revised",
+        f"{slug}-final-summary-revised",
+    ):
+        for ext in (".md", ".json"):
+            (gen_dir / f"{rev_stem}{ext}").unlink(missing_ok=True)
     inputs = {
         "subject": subject,
         "qp_name": slug,

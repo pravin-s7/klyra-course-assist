@@ -14,6 +14,8 @@ from sqlalchemy import func
 from klyra.storage.db import get_session_factory
 from klyra.storage.models import ChatSessionRecord, FileOwnershipRecord, UserRecord
 
+ADMIN_ONLY_OWNER = "__admin_only__"
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -116,6 +118,15 @@ def delete_user(user_id: str) -> bool:
         user = session.query(UserRecord).filter(UserRecord.id == user_id).first()
         if user is None:
             return False
+        session.query(ChatSessionRecord).filter(
+            ChatSessionRecord.owner_id == user_id
+        ).delete(synchronize_session=False)
+        session.query(FileOwnershipRecord).filter(
+            FileOwnershipRecord.owner_id == user_id
+        ).update(
+            {FileOwnershipRecord.owner_id: ADMIN_ONLY_OWNER, FileOwnershipRecord.modified_at: _now()},
+            synchronize_session=False,
+        )
         session.delete(user)
         return True
 
@@ -233,8 +244,8 @@ def delete_chat_session(session_id: str) -> bool:
 
 # ── File ownership ─────────────────────────────────────────────────
 
-def set_file_owner(rel_path: str, owner_id: str, subject: str) -> None:
-    """Record (or overwrite) ownership of a generated file."""
+def set_file_owner(rel_path: str, owner_id: str, subject: str, *, overwrite: bool = True) -> None:
+    """Record (or optionally overwrite) ownership of a generated file."""
     with get_session_factory() as session:
         record = (
             session.query(FileOwnershipRecord)
@@ -245,10 +256,12 @@ def set_file_owner(rel_path: str, owner_id: str, subject: str) -> None:
             record = FileOwnershipRecord(
                 rel_path=rel_path, owner_id=owner_id, subject=subject, created_at=_now()
             )
-        else:
+            session.add(record)
+        elif overwrite:
             record.owner_id = owner_id
             record.subject = subject
-        session.add(record)
+            record.modified_at = _now()
+            session.add(record)
 
 
 def get_file_owner(rel_path: str) -> str | None:

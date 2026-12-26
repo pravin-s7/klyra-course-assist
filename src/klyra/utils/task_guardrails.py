@@ -333,6 +333,8 @@ def coding_test_cases_guardrail(task_output: TaskOutput) -> tuple[bool, Any]:
 
     disk_specs = _load_on_disk_problem_specs(subj, pkg_name) if pkg_name else []
     if len(disk_specs) > len(model.validated_problems):
+        from klyra.utils.coding_verifier import _discover_disk_solution_for_problem
+
         existing_nums = {vp.problem_number for vp in model.validated_problems}
         existing_titles = {vp.title.strip().lower() for vp in model.validated_problems if vp.title.strip()}
         for spec in disk_specs:
@@ -341,15 +343,21 @@ def coding_test_cases_guardrail(task_output: TaskOutput) -> tuple[bool, Any]:
                 and spec.title.strip().lower() not in existing_titles
             ):
                 _backfill_problem_tests_from_disk(spec, subj, pkg_name, len(disk_specs))
+                # Prefer any updated solution.* already written to disk via write_coding_package
+                disk_sol, disk_lang = _discover_disk_solution_for_problem(
+                    subj, pkg_name, spec.problem_number, len(disk_specs)
+                )
+                ref_sol = disk_sol or spec.reference_solution
+                prob_lang = disk_lang or spec.language
                 pub_tcs = spec.public_tests or spec.sample_tests
                 priv_tcs = spec.private_tests
-                if pub_tcs and priv_tcs and spec.reference_solution.strip():
+                if pub_tcs and priv_tcs and ref_sol.strip():
                     model.validated_problems.append(
                         ValidatedProblemResult(
                             problem_number=spec.problem_number,
                             title=spec.title,
-                            language=spec.language,
-                            reference_solution=spec.reference_solution,
+                            language=prob_lang,
+                            reference_solution=ref_sol,
                             readme_markdown=render_coding_readme_markdown(spec, skill),
                             public_tests=pub_tcs,
                             private_tests=priv_tcs,
@@ -371,6 +379,7 @@ def coding_test_cases_guardrail(task_output: TaskOutput) -> tuple[bool, Any]:
         )
 
     total_probs = max(len(model.validated_problems), expected_total)
+    all_failures: list[str] = []
     for vp in model.validated_problems:
         ok, detail = verify_and_sync_validated_problem(
             vp=vp,
@@ -381,8 +390,15 @@ def coding_test_cases_guardrail(task_output: TaskOutput) -> tuple[bool, Any]:
             sync_to_disk=bool(pkg_name),
         )
         if not ok:
-            model.all_passed = False
-            return False, detail
+            all_failures.append(detail)
+
+    if all_failures:
+        model.all_passed = False
+        header = (
+            f"{len(all_failures)}/{len(model.validated_problems)} coding problem(s) failed sandbox validation. "
+            "Fix ALL failing problems listed below using `run_code` and `write_coding_package` before returning:\n\n"
+        )
+        return False, header + "\n\n---\n\n".join(all_failures)
 
     model.all_passed = all(vp.execution_verified for vp in model.validated_problems)
     return _finalize_guardrail_output(task_output, model, skill)

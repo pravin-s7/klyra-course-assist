@@ -433,10 +433,6 @@ def run_coding_generation(
             f"pyq_similar ({pyq_similar}) cannot exceed num_questions ({num_questions})."
         )
 
-    import os
-
-    os.environ["CREWAI_STORAGE_DIR"] = f".db/{subject}"
-
     from klyra.crews.base_task import set_active_crew_inputs
     from klyra.crews.coding_problem_crew.coding_problem_crew import CodingProblemCrew
     from klyra.services.skill_service import build_skill_prompt_inputs, load_subject_skill
@@ -456,6 +452,16 @@ def run_coding_generation(
     coding_dir = fs.generated_dir(subject) / "coding"
     coding_dir.mkdir(parents=True, exist_ok=True)
     slug = fs.slugify(name)
+    # Purge stale `-revised.{md,json}` sidecars from any previous run under the same slug
+    for rev_stem in (
+        f"{slug}-problems-revised",
+        f"{slug}-testcases-revised",
+        f"{slug}-coding-discrepancy-report-revised",
+        f"{slug}-final-summary-revised",
+    ):
+        for ext in (".md", ".json"):
+            (coding_dir / f"{rev_stem}{ext}").unlink(missing_ok=True)
+
     inputs = {
         "subject": subject,
         "name": slug,
@@ -474,7 +480,8 @@ def run_coding_generation(
         **build_skill_prompt_inputs(subject),
     }
     set_active_crew_inputs(inputs)
-    result = CodingProblemCrew().crew().kickoff(inputs=inputs)
+    with fs.crewai_storage_context(f".db/{subject}"):
+        result = CodingProblemCrew().crew().kickoff(inputs=inputs)
 
     # Post-crew deterministic verification, escalating auto-repair & rollback loop
     pkg_root = fs.coding_package_dir(subject, name)

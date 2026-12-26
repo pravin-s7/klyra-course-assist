@@ -241,6 +241,7 @@ body {
 
 #chatArea {
     flex: 1;
+    min-height: 0;
     display: flex;
     flex-direction: column;
     height: 100%;
@@ -734,7 +735,7 @@ body {
     display: flex;
     flex-direction: column;
     align-items: flex-end;
-    text-align: right;
+    text-align: left;
 }
 
 .message-bubble {
@@ -786,8 +787,8 @@ body {
     border-radius: var(--radius) 4px var(--radius) var(--radius);
     display: inline-flex;
     flex-direction: column;
-    align-items: flex-end;
-    text-align: right;
+    align-items: stretch;
+    text-align: left;
     max-width: 100%;
 }
 
@@ -798,13 +799,22 @@ body {
 
 .message.user .message-text-body {
     width: 100%;
-    text-align: right;
+    text-align: left;
+    white-space: pre-wrap;
+}
+
+.message.user .message-text-body p {
+    margin: 0 0 6px;
+}
+
+.message.user .message-text-body p:last-child {
+    margin-bottom: 0;
 }
 
 .message.user .message-text-body ul,
 .message.user .message-text-body ol {
-    margin-left: 0;
-    list-style-position: inside;
+    margin-left: 18px;
+    list-style-position: outside;
 }
 
 .message.user .message-attachment-name {
@@ -1600,6 +1610,11 @@ dialog:modal {
 dialog::backdrop {
     overflow: hidden;
     overscroll-behavior: contain;
+    background-color: rgba(0, 0, 0, 0.72);
+}
+
+[data-theme="light"] dialog::backdrop {
+    background-color: rgba(0, 0, 0, 0.45);
 }
 
 /* ── Chat Image Attachment Composer & Message Thumbnails ─────────── */
@@ -1935,6 +1950,7 @@ dialog::backdrop {
     padding-bottom: 14px;
     border-bottom: 1px solid var(--border);
     flex-wrap: wrap;
+    flex-shrink: 0;
 }
 
 .artifacts-header-left {
@@ -2039,6 +2055,7 @@ dialog::backdrop {
     display: flex;
     flex-direction: column;
     gap: 10px;
+    flex-shrink: 0;
 }
 
 .artifacts-filter-row {
@@ -2156,8 +2173,9 @@ dialog::backdrop {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding-right: 6px;
-    padding-bottom: 12px;
+    padding-bottom: 16px;
     display: flex;
     flex-direction: column;
     gap: 14px;
@@ -2170,11 +2188,13 @@ dialog::backdrop {
     font-size: 13.5px;
     border: 1px dashed var(--border);
     border-radius: 10px;
+    flex-shrink: 0;
 }
 
 .artifacts-list {
     display: flex;
     flex-direction: column;
+    flex-shrink: 0;
     border: 1px solid var(--border);
     border-radius: 10px;
     background: var(--bg-primary);
@@ -2182,6 +2202,7 @@ dialog::backdrop {
 }
 
 .artifacts-group {
+    flex-shrink: 0;
     border: 1px solid var(--border);
     border-radius: 10px;
     background: var(--bg-tertiary);
@@ -2272,6 +2293,7 @@ details.artifacts-group:not([open]) .artifacts-group-chevron {
 .artifact-row {
     display: flex;
     align-items: center;
+    flex-shrink: 0;
     gap: 12px;
     padding: 10px 14px;
     border-bottom: 1px solid var(--border);

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 from datetime import datetime, timezone
 import io
 import json
@@ -11,6 +12,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 
@@ -68,6 +70,26 @@ _MIME_TYPES = {
 }
 
 background_tasks_state: dict[str, dict] = {}
+_BG_TASKS_LOCK = threading.Lock()
+_MAX_COMPLETED_BG_TASKS = 200
+_MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+_VALID_UPLOAD_CATEGORY_RE = re.compile(r"^(?:week_[1-9]\d*|pyq|transcripts|additional)$")
+_ACTIVE_BG_CAPTURE: contextvars.ContextVar["BackgroundLogCapture | None"] = contextvars.ContextVar(
+    "_klyra_active_bg_capture", default=None
+)
+
+
+def _prune_background_tasks() -> None:
+    """Evict oldest completed/errored entries when `background_tasks_state` exceeds cap."""
+    with _BG_TASKS_LOCK:
+        done_ids = [
+            tid
+            for tid, state in background_tasks_state.items()
+            if state.get("status") in {"completed", "error", "failed"}
+        ]
+        while len(done_ids) > _MAX_COMPLETED_BG_TASKS:
+            oldest = done_ids.pop(0)
+            background_tasks_state.pop(oldest, None)
 
 
 class BackgroundLogCapture(io.StringIO):
@@ -75,28 +97,55 @@ class BackgroundLogCapture(io.StringIO):
         super().__init__()
         self.task_id = task_id
         self.state_dict = state_dict
-        if "logs" not in self.state_dict[self.task_id]:
+        self._lock = threading.Lock()
+        if task_id in self.state_dict and "logs" not in self.state_dict[self.task_id]:
             self.state_dict[self.task_id]["logs"] = ""
 
-    def write(self, string: str):
-        sys.__stdout__.write(string)
-        sys.__stdout__.flush()
-        self.state_dict[self.task_id]["logs"] += string
+    def write(self, string: str) -> int:
+        if not string:
+            return 0
+        if sys.__stdout__ is not None:
+            try:
+                sys.__stdout__.write(string)
+                sys.__stdout__.flush()
+            except Exception:
+                pass
+        with self._lock:
+            if self.task_id in self.state_dict:
+                self.state_dict[self.task_id]["logs"] = (
+                    self.state_dict[self.task_id].get("logs", "") + string
+                )
+        return len(string)
+
+
+class _ContextBgLogHandler(logging.Handler):
+    """Single root handler that forwards log records only to the current context's capture."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        capture = _ACTIVE_BG_CAPTURE.get()
+        if capture is None:
+            return
+        try:
+            capture.write(self.format(record) + "\n")
+        except Exception:
+            pass
+
+
+_bg_root_handler = _ContextBgLogHandler(level=logging.INFO)
+_bg_root_handler.setFormatter(logging.Formatter("%(message)s"))
+_root_lg = logging.getLogger()
+if not any(isinstance(h, _ContextBgLogHandler) for h in _root_lg.handlers):
+    _root_lg.addHandler(_bg_root_handler)
 
 
 @contextlib.contextmanager
 def background_logger(task_id: str, state_dict: dict):
     capture = BackgroundLogCapture(task_id, state_dict)
-    log_handler = logging.StreamHandler(capture)
-    log_handler.setLevel(logging.INFO)
-    log_handler.setFormatter(logging.Formatter("%(message)s"))
-    root_logger = logging.getLogger()
-    root_logger.addHandler(log_handler)
+    token = _ACTIVE_BG_CAPTURE.set(capture)
     try:
-        with contextlib.redirect_stdout(capture), contextlib.redirect_stderr(capture):
-            yield
+        yield capture
     finally:
-        root_logger.removeHandler(log_handler)
+        _ACTIVE_BG_CAPTURE.reset(token)
 
 
 class DeleteRequest(BaseModel):
@@ -140,7 +189,7 @@ def _resolve_docs_file(path: str, user: UserRecord) -> tuple[Path | None, str]:
     docs_root = docs_base.resolve()
     for cand in candidates:
         fp = (docs_base / cand).resolve()
-        if str(fp).startswith(str(docs_root)) and fp.exists() and fp.is_file():
+        if fp.is_relative_to(docs_root) and fp != docs_root and fp.exists() and fp.is_file():
             rel = fp.relative_to(docs_root).as_posix()
             return fp, rel
 
@@ -151,8 +200,9 @@ def _resolve_docs_file(path: str, user: UserRecord) -> tuple[Path | None, str]:
 def _resolve_download_target(subject: str, folder: str) -> Path | None:
     """Resolve a folder or file inside `docs/<subject>/` for `/api/download/<subject>/<folder>`."""
     docs_base = _docs_dir()
+    docs_root = docs_base.resolve()
     subj_root = (docs_base / subject).resolve()
-    if not str(subj_root).startswith(str(docs_base.resolve())):
+    if not subj_root.is_relative_to(docs_root) or subj_root == docs_root:
         return None
 
     clean = (folder or "").strip().lstrip("/")
@@ -181,28 +231,29 @@ def _resolve_download_target(subject: str, folder: str) -> Path | None:
 
     for cand in candidates:
         resolved = cand.resolve()
-        if str(resolved).startswith(str(subj_root)) and resolved.exists():
+        if resolved.is_relative_to(subj_root) and resolved.exists():
             return resolved
 
     gen_root = (subj_root / "generated").resolve()
     if gen_root.exists():
         target_names = {Path(f).name.lower() for f in raw_forms if f}
         for p in sorted(gen_root.rglob("*")):
-            if p.name.lower() in target_names and str(p.resolve()).startswith(str(subj_root)):
+            if p.name.lower() in target_names and p.resolve().is_relative_to(subj_root):
                 return p.resolve()
 
-    return (subj_root / clean).resolve()
+    resolved_fallback = (subj_root / clean).resolve()
+    if not resolved_fallback.is_relative_to(subj_root):
+        return None
+    return resolved_fallback
 
 
 def _collect_prefix_bundle_files(subject: str, folder: str) -> tuple[str, list[Path]]:
     """Find all generated files (and referenced diagram images) matching a QP/teaching/coding prefix
     such as `endterm-graph-qp` or `matrix-lab` when no single folder matches."""
-    import re
-
     docs_base = _docs_dir().resolve()
     subj_root = (docs_base / subject).resolve()
     gen_root = (subj_root / "generated").resolve()
-    if not gen_root.exists() or not str(subj_root).startswith(str(docs_base)):
+    if not gen_root.exists() or not subj_root.is_relative_to(docs_base) or subj_root == docs_base:
         return "", []
 
     clean = (folder or "").strip().lstrip("/")
@@ -274,7 +325,7 @@ async def serve_file(
     """Serve generated files or assets for inline display, preview, or download (owner/course gated)."""
     docs_base = _docs_dir().resolve()
     file_path, rel_path = _resolve_docs_file(path, user)
-    if file_path is None or not str(file_path).startswith(str(docs_base)):
+    if file_path is None or not file_path.is_relative_to(docs_base) or file_path == docs_base:
         return Response(status_code=403)
 
     if not can_read_generated_file(user, rel_path):
@@ -306,10 +357,21 @@ async def serve_file(
             media_type="application/octet-stream",
         )
 
+    safe_disp_name = file_path.name.replace('"', "_").replace("\r", "").replace("\n", "")
+    inline_headers: dict[str, str] = {
+        "Content-Disposition": f'inline; filename="{safe_disp_name}"',
+        "X-Content-Type-Options": "nosniff",
+    }
+    if suffix == ".svg":
+        # Sandbox direct SVG views so embedded <script> or event handlers never execute,
+        # while still rendering cleanly inside <img> tags.
+        inline_headers["Content-Security-Policy"] = (
+            "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox"
+        )
     return FileResponse(
         path=str(file_path),
         media_type=media_type,
-        headers={"Content-Disposition": f'inline; filename="{file_path.name}"'},
+        headers=inline_headers,
     )
 
 
@@ -324,7 +386,7 @@ async def preview_file_page(
 
     docs_base = _docs_dir().resolve()
     file_path, rel_path = _resolve_docs_file(path, user)
-    if file_path is None or not str(file_path).startswith(str(docs_base)):
+    if file_path is None or not file_path.is_relative_to(docs_base) or file_path == docs_base:
         return HTMLResponse("<h3>403 Forbidden: Invalid file path</h3>", status_code=403)
 
     if not can_read_generated_file(user, rel_path):
@@ -380,25 +442,47 @@ async def preview_file_page(
             <div id="mdRendered" class="doc-preview-content markdown-rendered" style="background:var(--bg-tertiary);border:1px solid var(--border);border-radius:12px;padding:28px 32px;max-height:none;overflow:visible;"></div>
             <pre id="mdRaw" style="display:none;background:var(--bg-tertiary);border:1px solid var(--border);border-radius:12px;padding:24px;overflow-x:auto;white-space:pre-wrap;word-break:break-word;font-size:13px;line-height:1.6;">{_html.escape(text_content)}</pre>
         </div>
+        <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.6/dist/purify.min.js"></script>
         <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
         <script>
-            MathJax = {{
-                tex: {{ inlineMath: [['$', '$'], ['\\\\(', '\\\\)']], displayMath: [['$$', '$$'], ['\\\\[', '\\\\]']] }}
+            window.MathJax = {{
+                tex: {{
+                    inlineMath: [['$', '$'], ['\\\\(', '\\\\)']],
+                    displayMath: [['$$', '$$'], ['\\\\[', '\\\\]']],
+                    processEscapes: true
+                }},
+                startup: {{
+                    ready: () => {{
+                        MathJax.startup.defaultReady();
+                        const target = document.getElementById('mdRendered');
+                        if (target) {{
+                            MathJax.typesetPromise([target]).catch(() => {{}});
+                        }}
+                    }}
+                }}
             }};
         </script>
         <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
-        <script src="/static/markdown.js?v=5"></script>
+        <script src="/static/markdown.js?v=7"></script>
         <script>
             const rawMd = {json_text};
             const srcUrl = {json_url};
             const renderedEl = document.getElementById('mdRendered');
             const rawEl = document.getElementById('mdRaw');
-            renderedEl.innerHTML = renderMarkdown(rawMd, srcUrl);
-            window.addEventListener('load', () => {{
+            if (typeof safeSetMarkdown === 'function') {{
+                safeSetMarkdown(renderedEl, rawMd, srcUrl);
+            }} else {{
+                renderedEl.innerHTML = renderMarkdown(rawMd, srcUrl);
+            }}
+            function _typesetPreviewMath() {{
                 if (window.MathJax && window.MathJax.typesetPromise) {{
-                    MathJax.typesetPromise([renderedEl]).catch(() => {{}});
+                    window.MathJax.typesetPromise([renderedEl]).catch(() => {{}});
                 }}
-            }});
+            }}
+            window.addEventListener('load', _typesetPreviewMath);
+            if (window.MathJax && window.MathJax.startup && window.MathJax.startup.promise) {{
+                window.MathJax.startup.promise.then(_typesetPreviewMath).catch(() => {{}});
+            }}
             function toggleRawMd(btn) {{
                 const showingRaw = rawEl.style.display !== 'none';
                 rawEl.style.display = showingRaw ? 'none' : 'block';
@@ -490,7 +574,7 @@ async def download_folder(
     docs_base = _docs_dir().resolve()
     target_path = _resolve_download_target(subject, folder)
 
-    if target_path is None or not str(target_path).startswith(str(docs_base)):
+    if target_path is None or not target_path.is_relative_to(docs_base) or target_path == docs_base:
         return Response(status_code=403, content="Invalid path")
 
     if not target_path.exists():
@@ -546,7 +630,7 @@ async def download_folder(
 
     # Collect sibling <pkg>-*.md / .json / .tex / .pdf files when zipping a package subfolder inside generated/
     extra_sibling_files: list[Path] = []
-    if str(target_path).startswith(str(generated_root)) and target_path.name.lower() not in {
+    if target_path.is_relative_to(generated_root) and target_path.name.lower() not in {
         "generated",
         "coding",
         "teaching",
@@ -558,7 +642,7 @@ async def download_folder(
                 if sname.startswith(pkg_prefix + "-") or sname.startswith(pkg_prefix + "."):
                     extra_sibling_files.append(sib.resolve())
 
-    if str(generated_root) in str(target_path) and user.role != "admin":
+    if target_path.is_relative_to(generated_root) and user.role != "admin":
         for f in list(target_path.rglob("*")) + extra_sibling_files:
             if f.is_file():
                 rel = f.relative_to(docs_base).as_posix()
@@ -615,33 +699,82 @@ async def upload_files(
     except ValueError as e:
         return Response(status_code=400, content=str(e))
 
+    category = (category or "").strip()
+    if not _VALID_UPLOAD_CATEGORY_RE.fullmatch(category):
+        return Response(
+            status_code=400,
+            content=f"Invalid category '{category}'. Expected week_<N>, pyq, transcripts, or additional.",
+        )
+
     cat_path_map = {
         "pyq": "pyq",
         "transcripts": "transcripts",
         "additional": "additional",
     }
     dir_name = cat_path_map.get(category, category)
-    target_dir = _docs_dir() / subject / dir_name
+    docs_root = _docs_dir().resolve()
+    target_dir = (_docs_dir() / subject / dir_name).resolve()
+    if not target_dir.is_relative_to(docs_root):
+        return Response(status_code=400, content="Invalid target upload directory")
     target_dir.mkdir(parents=True, exist_ok=True)
 
+    files_copied: list[Path] = []
+    uploaded_names: list[str] = []
+    try:
+        for upload_file in files:
+            raw_name = (upload_file.filename or "").replace("\\", "/")
+            safe_name = Path(raw_name).name.strip()
+            if not safe_name or safe_name in {".", ".."} or safe_name.startswith("."):
+                for prev in files_copied:
+                    prev.unlink(missing_ok=True)
+                return Response(status_code=400, content="Invalid uploaded filename")
+            file_path = (target_dir / safe_name).resolve()
+            if not file_path.is_relative_to(target_dir):
+                for prev in files_copied:
+                    prev.unlink(missing_ok=True)
+                return Response(status_code=400, content="Filename path traversal rejected")
+            total_written = 0
+            with open(file_path, "wb") as buffer:
+                while True:
+                    chunk = upload_file.file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total_written += len(chunk)
+                    if total_written > _MAX_UPLOAD_BYTES:
+                        buffer.close()
+                        file_path.unlink(missing_ok=True)
+                        for prev in files_copied:
+                            prev.unlink(missing_ok=True)
+                        return Response(
+                            status_code=413,
+                            content=f"Uploaded file '{safe_name}' exceeds {_MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit",
+                        )
+                    buffer.write(chunk)
+            files_copied.append(file_path)
+            uploaded_names.append(safe_name)
+    except Exception as e:
+        for prev in files_copied:
+            prev.unlink(missing_ok=True)
+        return Response(status_code=500, content=f"Upload failed: {e}")
+
+    if not files_copied:
+        return Response(status_code=400, content="No valid files uploaded")
+
     task_id = str(uuid.uuid4())
+    now_iso = datetime.now(timezone.utc).isoformat()
     background_tasks_state[task_id] = {
         "status": "running",
         "progress": 0,
         "message": "Starting ingestion...",
         "logs": "",
+        "owner_id": user.id,
+        "username": user.username,
+        "subject": subject,
+        "category": category,
+        "files": uploaded_names,
+        "created_at": now_iso,
     }
-
-    files_copied = []
-    try:
-        for upload_file in files:
-            if upload_file.filename:
-                file_path = target_dir / upload_file.filename
-                with open(file_path, "wb") as buffer:
-                    shutil.copyfileobj(upload_file.file, buffer)
-                files_copied.append(file_path)
-    except Exception as e:
-        return Response(status_code=500, content=f"Upload failed: {e}")
+    _prune_background_tasks()
 
     def ingest_background():
         with background_logger(task_id, background_tasks_state):
@@ -652,30 +785,35 @@ async def upload_files(
                 else:
                     kwargs["categories"] = [category]
                 run_ingestion(subject, **kwargs)
-                background_tasks_state[task_id] = {
-                    "status": "completed",
-                    "progress": 100,
-                    "message": "Indexing complete",
-                    "logs": background_tasks_state[task_id].get("logs", ""),
-                }
+                background_tasks_state[task_id].update(
+                    {
+                        "status": "completed",
+                        "progress": 100,
+                        "message": "Indexing complete",
+                    }
+                )
             except Exception as e:
                 logger.error(f"Ingestion failed for {subject}/{category}: {e}")
-                background_tasks_state[task_id] = {
-                    "status": "error",
-                    "progress": 0,
-                    "message": f"Ingestion failed: {e}",
-                    "logs": background_tasks_state[task_id].get("logs", ""),
-                }
+                background_tasks_state[task_id].update(
+                    {
+                        "status": "error",
+                        "progress": 0,
+                        "message": f"Ingestion failed: {e}",
+                        "error": str(e),
+                    }
+                )
                 for f in files_copied:
                     try:
                         f.unlink(missing_ok=True)
                     except Exception:
                         pass
-                if not any(target_dir.iterdir()):
+                if target_dir.exists() and not any(target_dir.iterdir()):
                     try:
                         target_dir.rmdir()
                     except Exception:
                         pass
+            finally:
+                _prune_background_tasks()
 
     background_tasks.add_task(ingest_background)
     return {"message": "Files uploaded successfully. Indexing started.", "task_id": task_id}
@@ -683,7 +821,13 @@ async def upload_files(
 
 @router.get("/api/tasks/{task_id}")
 async def get_task_status(task_id: str, user: UserRecord = Depends(get_current_user)):
-    return background_tasks_state.get(task_id, {"status": "unknown"})
+    task = background_tasks_state.get(task_id)
+    if task is None:
+        return {"status": "unknown"}
+    owner_id = task.get("owner_id")
+    if owner_id and user.role != "admin" and owner_id != user.id:
+        raise HTTPException(status_code=403, detail="You do not have access to this task")
+    return task
 
 
 @router.get("/api/subjects")
@@ -704,20 +848,24 @@ def get_subjects(user: UserRecord = Depends(get_current_user)):
 async def list_index(subject: str, user: UserRecord = Depends(get_current_user)):
     if not can_access_subject(user, subject):
         return Response(status_code=403, content="You are not assigned to this course")
-    from klyra.utils.fs import discover_subject_files
+    from klyra.utils.fs import discover_subject_files, validate_subject
 
     try:
-        sources = discover_subject_files(subject)
+        subject = validate_subject(subject)
+        sources = discover_subject_files(subject, root=_docs_dir())
+    except ValueError as e:
+        return Response(status_code=400, content=str(e))
     except FileNotFoundError:
         return {"folders": [], "files": []}
 
     folders = set()
     files = []
-    source_dir = Path("docs") / subject
+    source_dir = (_docs_dir() / subject).resolve()
     for s in sources:
-        files.append(str(s.path.resolve()))
+        resolved_s = s.path.resolve()
+        files.append(str(resolved_s))
         try:
-            rel = s.path.relative_to(source_dir)
+            rel = resolved_s.relative_to(source_dir)
             if len(rel.parts) > 1:
                 folders.add(rel.parts[0])
         except ValueError as e:
@@ -736,24 +884,51 @@ async def delete_index(
     if not can_access_subject(user, subject):
         return Response(status_code=403, content="You are not assigned to this course")
     from klyra.services.ingestion_service import run_ingestion
-    from klyra.utils.fs import discover_subject_files
+    from klyra.utils.fs import discover_subject_files, validate_subject
 
-    files_to_delete = []
+    try:
+        subject = validate_subject(subject)
+    except ValueError as e:
+        return Response(status_code=400, content=str(e))
+
+    docs_base = _docs_dir()
+    docs_root = docs_base.resolve()
+    subject_dir_resolved = (docs_base / subject).resolve()
+    if not subject_dir_resolved.is_relative_to(docs_root) or subject_dir_resolved == docs_root:
+        return Response(status_code=400, content="Invalid subject")
+
+    files_to_delete: list[str] = []
     if req.type == "folders":
         try:
-            sources = discover_subject_files(subject)
-            source_dir = Path("docs") / subject
+            sources = discover_subject_files(subject, root=docs_base)
             for s in sources:
                 try:
-                    rel = s.path.relative_to(source_dir)
+                    resolved_s = s.path.resolve()
+                    rel = resolved_s.relative_to(subject_dir_resolved)
                     if len(rel.parts) > 0 and rel.parts[0] in req.items:
-                        files_to_delete.append(str(s.path.resolve()))
+                        files_to_delete.append(str(resolved_s))
                 except ValueError:
                     pass
         except FileNotFoundError:
             pass
     else:
-        files_to_delete = req.items
+        for raw_item in req.items:
+            cand = Path(raw_item)
+            resolved_cand = (
+                cand.resolve() if cand.is_absolute() else (subject_dir_resolved / raw_item.lstrip("/")).resolve()
+            )
+            if not resolved_cand.is_relative_to(subject_dir_resolved) or resolved_cand == subject_dir_resolved:
+                return Response(
+                    status_code=403,
+                    content="Cannot delete files outside the target subject directory",
+                )
+            rel_to_docs = resolved_cand.relative_to(docs_root).as_posix()
+            if not can_read_generated_file(user, rel_to_docs):
+                return Response(
+                    status_code=403,
+                    content="You do not have permission to delete this file",
+                )
+            files_to_delete.append(str(resolved_cand))
 
     if not files_to_delete:
         return {"message": "No files found to delete"}
@@ -765,45 +940,62 @@ async def delete_index(
         "progress": 0,
         "message": "Starting deletion...",
         "logs": "",
+        "owner_id": user.id,
+        "username": user.username,
+        "subject": subject,
+        "category": "delete",
+        "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    docs_base = _docs_dir()
+    _prune_background_tasks()
 
     def delete_background():
         with background_logger(task_id, background_tasks_state):
-            for i, file_path in enumerate(files_to_delete):
-                try:
-                    run_ingestion(subject, delete_file=file_path)
+            try:
+                for i, file_path in enumerate(files_to_delete):
                     try:
-                        p = Path(file_path)
-                        if p.exists() and str(p.resolve()).startswith(str(docs_base.resolve())):
-                            p.unlink()
-                            parent = p.parent
-                            subject_dir_resolved = (docs_base / subject).resolve()
-                            while parent != subject_dir_resolved:
-                                if not any(parent.iterdir()):
-                                    parent.rmdir()
-                                    parent = parent.parent
-                                else:
-                                    break
+                        run_ingestion(subject, delete_file=file_path)
+                        try:
+                            p = Path(file_path).resolve()
+                            if (
+                                p.exists()
+                                and p.is_file()
+                                and p.is_relative_to(subject_dir_resolved)
+                                and p != subject_dir_resolved
+                            ):
+                                p.unlink()
+                                parent = p.parent
+                                while (
+                                    parent != subject_dir_resolved
+                                    and parent.is_relative_to(subject_dir_resolved)
+                                ):
+                                    if not any(parent.iterdir()):
+                                        parent.rmdir()
+                                        parent = parent.parent
+                                    else:
+                                        break
+                        except Exception as e:
+                            logger.error(f"Failed to delete physical file {file_path}: {e}")
                     except Exception as e:
-                        logger.error(f"Failed to delete physical file {file_path}: {e}")
-                except Exception as e:
-                    logger.error(f"Failed to delete {file_path} from index: {e}")
+                        logger.error(f"Failed to delete {file_path} from index: {e}")
 
-                pct = int(((i + 1) / total_files) * 100)
-                background_tasks_state[task_id] = {
-                    "status": "running",
-                    "progress": pct,
-                    "message": f"Deleting {i+1}/{total_files}...",
-                    "logs": background_tasks_state[task_id].get("logs", ""),
-                }
+                    pct = int(((i + 1) / total_files) * 100)
+                    background_tasks_state[task_id].update(
+                        {
+                            "status": "running",
+                            "progress": pct,
+                            "message": f"Deleting {i+1}/{total_files}...",
+                        }
+                    )
 
-            background_tasks_state[task_id] = {
-                "status": "completed",
-                "progress": 100,
-                "message": "Deletion complete",
-                "logs": background_tasks_state[task_id].get("logs", ""),
-            }
+                background_tasks_state[task_id].update(
+                    {
+                        "status": "completed",
+                        "progress": 100,
+                        "message": "Deletion complete",
+                    }
+                )
+            finally:
+                _prune_background_tasks()
 
     background_tasks.add_task(delete_background)
     return {"message": f"Started deletion of {len(files_to_delete)} files", "task_id": task_id}
@@ -899,8 +1091,15 @@ async def upload_chat_artifact(
         )
 
     subject_clean = subject.strip()
-    if subject_clean and not can_access_subject(user, subject_clean):
-        raise HTTPException(status_code=403, detail="You are not assigned to this subject.")
+    if subject_clean:
+        from klyra.utils.fs import validate_subject
+
+        try:
+            subject_clean = validate_subject(subject_clean)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        if not can_access_subject(user, subject_clean):
+            raise HTTPException(status_code=403, detail="You are not assigned to this subject.")
 
     safe_name = _safe_artifact_filename(raw_name, fallback_ext=ext)
     short_id = uuid.uuid4().hex[:8]

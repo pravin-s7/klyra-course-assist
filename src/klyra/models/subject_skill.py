@@ -19,6 +19,14 @@ class SubjectOutputFormats(BaseModel):
     page_break_between_questions: bool = False
     required_question_blocks: list[str] = Field(default_factory=list)
 
+    # LaTeX exam conversion preferences (customizable per subject in skill.md)
+    latex_course_header: str = ""
+    latex_author_tag: str = ""
+    latex_choice_style: Literal["choice_with_answer", "correct_choice"] = "choice_with_answer"
+    latex_use_newpage: bool = True
+    latex_extra_preamble: str = ""
+    latex_template_file: str = ""
+
     # Answer Key formatting preferences
     answer_key_style: Literal[
         "step_by_step", "execution_trace", "concise_with_rationale"
@@ -67,9 +75,11 @@ class SubjectSkillConfig(BaseModel):
     domain_pedagogical_rules: str = ""
     diagram_visual_conventions: str = ""
     qp_output_format_rules: str = ""
+    latex_output_format_rules: str = ""
     answer_key_output_format_rules: str = ""
     coding_output_format_rules: str = ""
     teaching_output_format_rules: str = ""
+    custom_instructions: str = ""
     raw_markdown: str = ""
 
     @property

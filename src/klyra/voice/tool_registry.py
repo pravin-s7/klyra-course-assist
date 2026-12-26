@@ -6,6 +6,7 @@ are generated automatically from this registry.
 """
 from __future__ import annotations
 
+import contextvars
 import difflib
 import logging
 import re
@@ -16,6 +17,20 @@ from typing import Any, Callable
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
+
+_ACTIVE_TOOL_USER: contextvars.ContextVar[Any | None] = contextvars.ContextVar(
+    "_klyra_active_tool_user", default=None
+)
+
+
+def _can_tool_user_read(rel_to_docs: str) -> bool:
+    """Enforce per-file RBAC for read-only tools when invoked by a Web Studio user."""
+    user = _ACTIVE_TOOL_USER.get()
+    if user is None or getattr(user, "role", "admin") == "admin":
+        return True
+    from klyra.auth.dependencies import can_read_generated_file
+
+    return can_read_generated_file(user, rel_to_docs)
 
 _CONFIRM_DESCRIPTION = (
     "Set to true ONLY if you have explicitly asked the user for permission to run this tool in previous messages and they said yes. "
@@ -40,6 +55,7 @@ class ToolDefinition:
     schema: type[BaseModel]
     handler: Callable[[dict[str, Any]], dict[str, Any]]
     required_override: list[str] | None = None
+    requires_confirmation: bool = True
 
     def to_gemini_declaration(self) -> dict[str, Any]:
         json_schema = self.schema.model_json_schema()
@@ -72,12 +88,13 @@ class ToolDefinition:
             if self.required_override is not None
             else json_schema.get("required", [])
         )
-        if "user_has_confirmed" not in required:
-            required.append("user_has_confirmed")
-        properties["user_has_confirmed"] = {
-            "type": "BOOLEAN",
-            "description": _CONFIRM_DESCRIPTION,
-        }
+        if self.requires_confirmation:
+            if "user_has_confirmed" not in required:
+                required.append("user_has_confirmed")
+            properties["user_has_confirmed"] = {
+                "type": "BOOLEAN",
+                "description": _CONFIRM_DESCRIPTION,
+            }
 
         return {
             "name": self.name,
@@ -98,6 +115,7 @@ def register_tool(
     description: str,
     schema: type[BaseModel],
     required_override: list[str] | None = None,
+    requires_confirmation: bool = True,
 ) -> Callable[[Callable[[dict[str, Any]], dict[str, Any]]], Callable[[dict[str, Any]], dict[str, Any]]]:
     """Decorator registering a single-source Klyra tool."""
 
@@ -108,6 +126,7 @@ def register_tool(
             schema=schema,
             handler=fn,
             required_override=required_override,
+            requires_confirmation=requires_confirmation,
         )
         return fn
 
@@ -199,7 +218,7 @@ class GenerateQPInput(BaseModel):
         "or provide both types and num_questions for a simpler spec."
     ),
     schema=GenerateQPInput,
-    required_override=["subject", "qp_name", "scope", "difficulty", "types", "num_questions"],
+    required_override=["subject", "qp_name", "scope", "difficulty"],
 )
 def run_generate_tool(args: dict[str, Any]) -> dict[str, Any]:
     from klyra.services.generation_service import run_generation
@@ -451,14 +470,17 @@ def run_delete_index_tool(args: dict[str, Any]) -> dict[str, Any]:
     if "source_file" in args and args["source_file"]:
         files_to_delete.append(args["source_file"])
     if "folder" in args and args["folder"]:
-        folder = args["folder"]
+        clean_folder = str(args["folder"]).strip().strip("/")
         try:
             sources = discover_subject_files(subject)
             source_dir = Path("docs") / subject
             for s in sources:
                 try:
                     rel = s.path.relative_to(source_dir)
-                    if str(rel).startswith(folder):
+                    if clean_folder and (
+                        (rel.parts and rel.parts[0] == clean_folder)
+                        or rel.is_relative_to(clean_folder)
+                    ):
                         files_to_delete.append(str(s.path.resolve()))
                 except ValueError:
                     pass
@@ -535,6 +557,7 @@ class ListDocumentsInput(BaseModel):
         "to find out the exact filenames before calling read_document."
     ),
     schema=ListDocumentsInput,
+    requires_confirmation=False,
 )
 def run_list_documents_tool(args: dict[str, Any]) -> dict[str, Any]:
     from klyra.utils import fs
@@ -547,9 +570,13 @@ def run_list_documents_tool(args: dict[str, Any]) -> dict[str, Any]:
     folder = (args.get("folder") or "").strip()
     try:
         subject_dir = fs.subject_dir(subject).resolve()
+        docs_root = subject_dir.parent.resolve()
         target_dir = (subject_dir / folder).resolve() if folder else subject_dir
-        if not str(target_dir).startswith(str(subject_dir)):
-            return {"message": f"Error: Path {folder} is outside the subject's docs directory."}
+        if not target_dir.is_relative_to(subject_dir):
+            return {
+                "status": "error",
+                "message": f"Error: Path {folder} is outside the subject's docs directory.",
+            }
 
         if folder and (not target_dir.exists() or not target_dir.is_dir()):
             resolved = _resolve_download_target(subject, folder)
@@ -557,8 +584,13 @@ def run_list_documents_tool(args: dict[str, Any]) -> dict[str, Any]:
                 target_dir = resolved
             else:
                 prefix, bundle_files = _collect_prefix_bundle_files(subject, folder)
-                if bundle_files:
-                    rel_files = sorted(str(p.relative_to(subject_dir)) for p in bundle_files)
+                visible_bundle = [
+                    p
+                    for p in bundle_files
+                    if _can_tool_user_read(p.resolve().relative_to(docs_root).as_posix())
+                ]
+                if visible_bundle:
+                    rel_files = sorted(str(p.relative_to(subject_dir)) for p in visible_bundle)
                     return {
                         "message": (
                             f"Files available for '{prefix}' in docs/{subject}/:\n- "
@@ -566,7 +598,10 @@ def run_list_documents_tool(args: dict[str, Any]) -> dict[str, Any]:
                             + f"\n\nDownloadable ZIP bundle link: [Download {prefix}.zip](/api/download/{subject}/{prefix})"
                         )
                     }
-                return {"message": f"Error: Folder '{folder}' not found in docs/{subject}/"}
+                return {
+                    "status": "error",
+                    "message": f"Error: Folder '{folder}' not found in docs/{subject}/",
+                }
 
         files_list = [p for p in target_dir.rglob("*") if p.is_file()]
         if folder and target_dir != subject_dir and target_dir.parent.exists():
@@ -578,7 +613,13 @@ def run_list_documents_tool(args: dict[str, Any]) -> dict[str, Any]:
                 ):
                     files_list.append(sib)
 
-        files = sorted({str(p.resolve().relative_to(subject_dir)) for p in files_list})
+        visible_files = [
+            p
+            for p in files_list
+            if p.resolve().is_relative_to(subject_dir)
+            and _can_tool_user_read(p.resolve().relative_to(docs_root).as_posix())
+        ]
+        files = sorted({str(p.resolve().relative_to(subject_dir)) for p in visible_files})
         if not files:
             return {"message": f"No files found in docs/{subject}/{folder}"}
         msg = f"Files available in docs/{subject}/{folder}:\n- ".rstrip("/") + "\n- ".join(files)
@@ -586,7 +627,7 @@ def run_list_documents_tool(args: dict[str, Any]) -> dict[str, Any]:
             msg += f"\n\nDownloadable ZIP bundle link: [Download {target_dir.name}.zip](/api/download/{subject}/{target_dir.name})"
         return {"message": msg}
     except Exception as exc:
-        return {"message": f"Error listing documents: {exc}"}
+        return {"status": "error", "message": f"Error listing documents: {exc}"}
 
 
 class ReadDocumentInput(BaseModel):
@@ -602,6 +643,7 @@ class ReadDocumentInput(BaseModel):
         "answer key, or other files instead of just relying on the tool success message."
     ),
     schema=ReadDocumentInput,
+    requires_confirmation=False,
 )
 def run_read_document_tool(args: dict[str, Any]) -> dict[str, Any]:
     from klyra.utils import fs
@@ -609,11 +651,24 @@ def run_read_document_tool(args: dict[str, Any]) -> dict[str, Any]:
     subject = str(args["subject"]).lower()
     filename = args["filename"]
     subject_dir = fs.subject_dir(subject).resolve()
+    docs_root = subject_dir.parent.resolve()
     target_path = (subject_dir / filename).resolve()
+
+    if not target_path.is_relative_to(subject_dir):
+        return {
+            "status": "error",
+            "message": f"Error: Path '{filename}' is outside the subject's docs directory.",
+        }
 
     if not target_path.exists():
         basename = Path(filename).name
-        all_files = [p for p in subject_dir.rglob("*") if p.is_file()]
+        all_files = [
+            p
+            for p in subject_dir.rglob("*")
+            if p.is_file()
+            and p.resolve().is_relative_to(subject_dir)
+            and _can_tool_user_read(p.resolve().relative_to(docs_root).as_posix())
+        ]
         matches = [p for p in all_files if p.name.lower() == basename.lower()]
         if not matches:
             matches = [p for p in all_files if basename.lower() in p.name.lower()]
@@ -631,18 +686,30 @@ def run_read_document_tool(args: dict[str, Any]) -> dict[str, Any]:
             available = "\n- ".join(str(p.relative_to(subject_dir)) for p in all_files[:20])
             if len(all_files) > 20:
                 available += "\n... (and more)"
-            return {"message": f"Error: Could not find any file matching '{basename}'. Available files in docs/{subject}/:\n- {available}"}
+            return {
+                "status": "error",
+                "message": f"Error: Could not find any file matching '{basename}'. Available files in docs/{subject}/:\n- {available}",
+            }
         target_path = matches[0].resolve()
 
-    if not str(target_path).startswith(str(subject_dir)):
-        return {"message": f"Error: Path {target_path} is outside the subject's docs directory."}
+    if not target_path.is_relative_to(subject_dir):
+        return {
+            "status": "error",
+            "message": f"Error: Path {target_path} is outside the subject's docs directory.",
+        }
     if not target_path.is_file():
-        return {"message": f"Error: '{target_path.name}' is not a file."}
+        return {"status": "error", "message": f"Error: '{target_path.name}' is not a file."}
+
+    rel_to_docs = target_path.relative_to(docs_root).as_posix()
+    if not _can_tool_user_read(rel_to_docs):
+        return {
+            "status": "error",
+            "message": "Access denied: you do not have permission to read this file.",
+        }
 
     try:
         suffix = target_path.suffix.lower()
         if suffix in {".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"}:
-            rel_to_docs = target_path.relative_to(subject_dir.parent).as_posix()
             web_url = f"/files/{rel_to_docs}"
             return {
                 "message": (
@@ -664,7 +731,7 @@ def run_read_document_tool(args: dict[str, Any]) -> dict[str, Any]:
             content = content[:100000] + "\n...[TRUNCATED]..."
         return {"message": f"File '{filename}' contents:\n\n{content}"}
     except Exception as exc:
-        return {"message": f"Error reading file '{filename}': {exc}"}
+        return {"status": "error", "message": f"Error reading file '{filename}': {exc}"}
 
 
 class GetSubjectSkillInput(BaseModel):
@@ -679,6 +746,7 @@ class GetSubjectSkillInput(BaseModel):
         "coding problems, and teaching material)."
     ),
     schema=GetSubjectSkillInput,
+    requires_confirmation=False,
 )
 def run_get_subject_skill_tool(args: dict[str, Any]) -> dict[str, Any]:
     from klyra.services.skill_service import load_subject_skill, render_subject_skill_markdown
@@ -739,6 +807,7 @@ class VerifyCodingPackageInput(BaseModel):
         "against its reference solution in the isolated Docker sandbox and return the pass/fail report."
     ),
     schema=VerifyCodingPackageInput,
+    requires_confirmation=False,
 )
 def run_verify_coding_package_tool(args: dict[str, Any]) -> dict[str, Any]:
     from klyra.services.coding_problem_service import verify_on_disk_coding_package

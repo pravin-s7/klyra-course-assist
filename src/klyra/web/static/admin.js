@@ -773,7 +773,7 @@ function _renderAdminArtifactRow(f, opts = {}) {
                 </a>
             ` : ''}
             ${canRevoke ? `
-                <button type="button" class="btn small-btn danger-btn" onclick="revokeFile('${escapeHtml(ownerId)}', '${safePath}', this)" title="Revoke user ownership (makes file shared across course)">
+                <button type="button" class="btn small-btn danger-btn" onclick="revokeFile('${escapeHtml(ownerId)}', '${safePath}', this)" title="Revoke user ownership (restricts file to admins only)">
                     Revoke
                 </button>
             ` : ''}
@@ -1247,7 +1247,7 @@ async function deleteUserSession(userId, sessionId, btn) {
 async function revokeFile(userId, relPath, btn) {
     const ok = await askConfirm({
         title: 'Revoke File Ownership',
-        message: `Revoke this user's exclusive ownership of "${relPath}"? Once revoked, the file becomes shared across all instructors assigned to that course.`,
+        message: `Revoke this user's ownership of "${relPath}"? Once revoked, non-admin instructors cannot access the file until reassigned.`,
         confirmText: 'Revoke Ownership',
         danger: true,
     });
@@ -1255,7 +1255,7 @@ async function revokeFile(userId, relPath, btn) {
     btn.disabled = true;
     const resp = await fetch(`/api/admin/users/${userId}/files/${relPath}`, { method: 'DELETE' });
     if (resp.ok) {
-        showToast('File ownership revoked (file is now course-shared)', 'success');
+        showToast('File ownership revoked (restricted to admins only)', 'success');
         if (document.getElementById('userDetailModal')?.open) {
             openUserDetail(allUsers.find(u => u.id === userId));
         }
@@ -1694,7 +1694,7 @@ async function loadConfig() {
                             <code class="config-env-name">${escapeHtml(r.env_key)}</code>
                         </div>
                         <div class="config-input-wrap">
-                            <input type="${r.type || 'text'}" name="${escapeHtml(r.env_key)}" value="${escapeHtml(r.v)}" class="admin-edit-row" autocomplete="off">
+                            <input type="${r.type || 'text'}" name="${escapeHtml(r.env_key)}" value="${escapeHtml(r.v)}" data-initial-value="${escapeHtml(r.v)}" class="admin-edit-row" autocomplete="off">
                             ${isSecret ? `
                                 <button type="button" class="btn small-btn secret-toggle-btn" onclick="toggleSecretInput(this)" title="Show/hide secret">
                                     <span class="material-symbols-outlined" style="font-size:15px;">visibility</span>
@@ -2019,9 +2019,14 @@ document.getElementById('updateSettingsForm').addEventListener('submit', async (
     const inputs = e.target.querySelectorAll('input[name]');
     const settings = {};
     inputs.forEach(input => {
-        if (input.name) {
-            settings[input.name] = input.value.trim();
+        if (!input.name) return;
+        const val = input.value.trim();
+        const initialVal = (input.dataset.initialValue || '').trim();
+        // Skip unchanged masked secrets/URLs so saving other settings never clobbers real secrets
+        if (val === initialVal && (val.includes('…') || /^\*{4,}$/.test(val) || /:\*{8}@/.test(val))) {
+            return;
         }
+        settings[input.name] = val;
     });
 
     const btn = e.target.querySelector('button[type="submit"]');

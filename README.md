@@ -178,10 +178,10 @@ Docker Compose starts the **Web Studio & REST API**, **Celery Worker**, **Postgr
    KLYRA_ADMIN_PASSWORD=change-me-admin-password
    ```
 
-2. **Build the coding sandbox images (optional, for coding problem verification)**
+2. **Build the coding sandbox images (optional, auto-built on first use when Docker is available)**
    ```bash
-   docker build -f Dockerfile.sandbox-python-db -t klyra-sandbox-python-db:latest .
-   docker build -f Dockerfile.sandbox-postgres  -t klyra-sandbox-postgres:latest .
+   docker build -f docker/bash-runner.Dockerfile -t klyra-bash-runner:latest docker/
+   docker build -f docker/python-postgres-runner.Dockerfile -t klyra-python-postgres-runner:latest docker/
    ```
 
 3. **Start the stack**
@@ -246,7 +246,7 @@ klyra ingest --subject ct --week 3 --pyq --transcript
 klyra ingest --subject python --file docs/python/week_1/lecture1.pdf --force
 
 # Remove a specific file from the vector index
-klyra delete-index --subject python --source-file docs/python/week_1/old.pdf
+klyra ingest --subject python --delete-file docs/python/week_1/old.pdf
 ```
 
 ### 2. Generate & Revise Question Papers
@@ -309,17 +309,16 @@ klyra revise-teach \
   --session-name week4-normalization \
   --notes "Add a 3NF vs BCNF comparison table"
 
-# Convert generated Markdown to LaTeX (.tex), PDF (.pdf), or Word (.docx)
+# Convert generated documents between Markdown and LaTeX (.tex)
 klyra convert \
   --subject ct \
-  --input docs/ct/generated/endterm-graph-qp-qp.md \
-  --to tex
+  --request "convert endterm-graph-qp-qp.md and endterm-graph-qp-answer-key.md to LaTeX"
 
 # Download a YouTube lecture transcript into docs/<subject>/transcripts/
 klyra transcript \
+  "https://www.youtube.com/watch?v=..." \
   --subject dbms \
-  --url "https://www.youtube.com/watch?v=..." \
-  --name week4-lecture
+  --title week4-lecture
 
 # Inspect, validate, or initialize a subject's skill.md configuration
 klyra skill --subject ct --show
@@ -340,20 +339,25 @@ klyra skill --subject new-course --init
   - **Instructors** are scoped to their assigned courses and own the files they generate.
 
 ### REST API (`/api/v1/*`)
-All long-running generation tasks are also exposed as asynchronous REST endpoints (authenticated via `X-API-Key: <KLYRA_API_KEY>`):
+All long-running generation tasks are exposed as asynchronous REST endpoints (authenticated via a logged-in Web Studio session cookie or `X-API-Key: <KLYRA_API_KEY>`):
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/health` | Health check for Qdrant, Redis, and server status |
-| `POST` | `/api/v1/ingest` | Enqueue document ingestion job |
-| `POST` | `/api/v1/generate` | Enqueue question paper generation job |
-| `POST` | `/api/v1/revise` | Enqueue question paper revision job |
-| `POST` | `/api/v1/coding-problems` | Enqueue coding problem set generation job |
-| `POST` | `/api/v1/coding-problems/revise` | Enqueue coding problem revision job |
-| `POST` | `/api/v1/teaching-material` | Enqueue teaching material generation job |
-| `POST` | `/api/v1/teaching-material/revise` | Enqueue teaching material revision job |
-| `POST` | `/api/v1/convert` | Enqueue format conversion job |
-| `POST` | `/api/v1/transcript` | Enqueue YouTube transcript fetch job |
+| `GET` | `/health` | Health check for server status |
+| `POST` | `/api/v1/subjects/{subject}/ingest` | Enqueue document ingestion job |
+| `POST` | `/api/v1/subjects/{subject}/files` | Upload source file and enqueue ingestion job |
+| `DELETE` | `/api/v1/subjects/{subject}/files` | Delete source file and purge its vector index entries |
+| `POST` | `/api/v1/subjects/{subject}/question-papers` | Enqueue question paper generation job |
+| `POST` | `/api/v1/subjects/{subject}/question-papers/{qp_name}/revisions` | Enqueue question paper revision job |
+| `POST` | `/api/v1/subjects/{subject}/coding-problems` | Enqueue coding problem set generation job |
+| `POST` | `/api/v1/subjects/{subject}/coding-problems/{name}/revisions` | Enqueue coding problem revision job |
+| `POST` | `/api/v1/subjects/{subject}/teaching-materials` | Enqueue teaching material generation job |
+| `POST` | `/api/v1/subjects/{subject}/teaching-materials/{session_name}/revisions` | Enqueue teaching material revision job |
+| `POST` | `/api/v1/subjects/{subject}/conversions` | Enqueue format conversion job |
+| `POST` | `/api/v1/subjects/{subject}/transcripts` | Enqueue YouTube transcript fetch job |
+| `GET` | `/api/v1/subjects/{subject}/skill` | Read subject `skill.md` configuration |
+| `PUT` | `/api/v1/subjects/{subject}/skill` | Validate and update subject `skill.md` |
+| `GET` | `/api/v1/subjects/{subject}/structured` | Read structured JSON outputs for a subject |
 | `GET` | `/api/v1/jobs/{job_id}` | Poll async job status, result, or error |
 
 ---

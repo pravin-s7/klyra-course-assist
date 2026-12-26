@@ -33,12 +33,57 @@ from klyra.services.skill_service import load_subject_skill
 from klyra.utils.fs import DOCS_ROOT
 
 _LEADING_OPT_RE = re.compile(
-    r"^\s*(?:\([a-zA-Z0-9]+\)|[a-zA-Z0-9]+[.)])\s*"
+    r"^\s*(?:\*\*)?(?:\([a-zA-Z0-9]+\)|[a-zA-Z0-9]+[.)])(?:\*\*)?\s*"
 )
 _LEAKED_ANSWER_RE = re.compile(
-    r"(?:^|\n)\s*(?:#{1,4}\s*(?:Correct\s+)?Answer\b|\*\*(?:Correct\s+)?Answer:?\*\*|\*\*Solution:?\*\*|Correct\s+Option\s*:)",
+    r"(?:^|\n)\s*(?:#{1,4}\s*(?:Correct\s+)?Answer\b"
+    r"|\*\*(?:Correct\s+)?Answer\s*:?\*\*"
+    r"|\*\*Solution\s*:?\*\*"
+    r"|(?:Correct\s+)?(?:Answer|Option)\s*:\s*[A-Za-z0-9(\[]+"
+    r"|Solution\s*:\s*\S+)",
     re.IGNORECASE,
 )
+_LEAKED_OPTION_HINT_RE = re.compile(
+    r"(?:\(\s*correct(?:\s+answer|\s+option)?\s*\)|\[\s*correct(?:\s+answer|\s+option)?\s*\]|\bthis\s+is\s+the\s+correct\s+(?:answer|option)\b)",
+    re.IGNORECASE,
+)
+_BARE_LATEX_CMD_RE = re.compile(
+    r"\\(?:pi|sigma|bowtie|leftouterjoin|rightouterjoin|fullouterjoin|rho|cup|cap|div|"
+    r"land|lor|neg|exists|forall|in|notin|subseteq|subset|mid|rightarrow|leftarrow|"
+    r"leftrightarrow|le|ge|neq|approx|times|cdot|sum|prod|frac|sqrt|text|mathcal|"
+    r"mathbf|lceil|rceil|lfloor|rfloor|infty|alpha|beta|gamma|delta|theta|lambda|mu|omega)\b"
+)
+
+
+def normalize_bare_latex_math(text: str) -> str:
+    """Wrap bare LaTeX expressions (e.g. `\\pi_{...}` or `\\{t[...] \\mid ...\\}`) in `$...$`
+    when they appear outside fenced/inline code blocks and lack math delimiters."""
+    if not text:
+        return ""
+    stripped = text.strip()
+    if (
+        "$" not in stripped
+        and "\\(" not in stripped
+        and "\\[" not in stripped
+        and "```" not in stripped
+        and "`" not in stripped
+        and _BARE_LATEX_CMD_RE.search(stripped)
+        and "\n" not in stripped
+    ):
+        return f"${stripped}$"
+    return text
+
+
+def _has_unbalanced_inline_math(text: str) -> bool:
+    """Return True if non-code text has an odd number of unescaped single `$` delimiters."""
+    if not text:
+        return False
+    # Strip fenced code blocks and inline code spans first
+    cleaned = re.sub(r"```[\s\S]*?```|`[^`\n]+`", "", text)
+    # Remove escaped \$ and display math $$
+    cleaned = cleaned.replace(r"\$", "")
+    cleaned = cleaned.replace("$$", "")
+    return cleaned.count("$") % 2 == 1
 
 
 def format_option_label(index: int, style: str = "(a)") -> str:
@@ -120,8 +165,16 @@ def _render_single_question(
         lines.append("")
         for idx, opt in enumerate(q.options):
             label = format_option_label(idx, fmt.option_label_style)
-            cleaned = strip_option_prefix(opt)
-            lines.append(f"{label} {cleaned}")
+            cleaned = normalize_bare_latex_math(strip_option_prefix(opt))
+            if "\n" in cleaned and not cleaned.startswith("```"):
+                # Keep multi-line option bodies cleanly grouped under the option label
+                lines.append(f"**{label}**")
+                lines.append("")
+                lines.append(cleaned)
+            else:
+                lines.append(f"**{label}** {cleaned}")
+            if idx < len(q.options) - 1:
+                lines.append("")
 
     return "\n".join(lines).strip()
 
@@ -825,14 +878,36 @@ def verify_rendered_markdown(
                 errors.append(
                     f"Question {q.question_number} has type '{q.question_type}', which is not in subject '{resolved_skill.subject_id}' allowed_question_types {sorted(allowed)}."
                 )
-            if _LEAKED_ANSWER_RE.search(q.stem):
+            if _LEAKED_ANSWER_RE.search(q.stem) or _LEAKED_OPTION_HINT_RE.search(q.stem):
                 errors.append(
                     f"Question {q.question_number} stem leaks the answer or solution."
                 )
-            if q.question_type in {"MCQ", "MSQ"} and len(q.options) < 2:
+            if _has_unbalanced_inline_math(q.stem):
                 errors.append(
-                    f"Question {q.question_number} ({q.question_type}) must provide at least 2 options (found {len(q.options)})."
+                    f"Question {q.question_number} stem has unbalanced `$` math delimiters."
                 )
+            if q.question_type in {"MCQ", "MSQ"}:
+                if len(q.options) < 2:
+                    errors.append(
+                        f"Question {q.question_number} ({q.question_type}) must provide at least 2 options (found {len(q.options)})."
+                    )
+                seen_opts: set[str] = set()
+                for idx, opt in enumerate(q.options):
+                    cleaned_opt = strip_option_prefix(opt)
+                    if _LEAKED_ANSWER_RE.search(cleaned_opt) or _LEAKED_OPTION_HINT_RE.search(cleaned_opt):
+                        errors.append(
+                            f"Question {q.question_number} option {chr(ord('A') + idx)} leaks the answer."
+                        )
+                    if _has_unbalanced_inline_math(cleaned_opt):
+                        errors.append(
+                            f"Question {q.question_number} option {chr(ord('A') + idx)} has unbalanced `$` math delimiters."
+                        )
+                    norm_opt = re.sub(r"\s+", " ", cleaned_opt).strip().lower()
+                    if norm_opt and norm_opt in seen_opts:
+                        errors.append(
+                            f"Question {q.question_number} contains duplicate option text ('{cleaned_opt[:60]}')."
+                        )
+                    seen_opts.add(norm_opt)
         if fmt.group_by_section and model.questions and "## Section " not in markdown_text:
             errors.append(
                 f"Subject '{resolved_skill.subject_id}' requires `group_by_section=True`, but no `## Section` headers were found."

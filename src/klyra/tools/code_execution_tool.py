@@ -74,8 +74,8 @@ LANGUAGE_RUNNERS: dict[str, LanguageRunner] = {
     "java": LanguageRunner(
         image="eclipse-temurin:21-jdk",
         filename="Solution.java",
-        compile_cmd=["javac", "Solution.java"],
-        run_cmd=["java", "Solution"],
+        compile_cmd=["javac", "-J-Xmx192m", "-J-XX:ActiveProcessorCount=1", "Solution.java"],
+        run_cmd=["java", "-Xmx192m", "-XX:ActiveProcessorCount=1", "Solution"],
     ),
     "c": LanguageRunner(
         image="gcc:13-bookworm",
@@ -387,9 +387,14 @@ def _docker_run(
     docker_bin = _docker_path()
     container_name = f"klyra-run-{uuid.uuid4().hex[:12]}"
     
+    security_flags = ["--security-opt=no-new-privileges"]
+    if image not in ("postgres:16-alpine", PYTHON_POSTGRES_RUNNER_IMAGE):
+        security_flags.append("--cap-drop=ALL")
+
     full_cmd = [
         docker_bin, "run", "--rm", "--name", container_name,
         "--network", "none",
+        *security_flags,
         f"--memory={MEMORY_LIMIT}", f"--memory-swap={MEMORY_LIMIT}",
         f"--cpus={CPU_LIMIT}", f"--pids-limit={PIDS_LIMIT}",
         "-v", f"{workdir}:/sandbox",
@@ -477,12 +482,85 @@ def _clean_source_code(source_code: str, language: str) -> str:
     if heredoc_match:
         code = heredoc_match.group(2).strip()
 
-    # 3. For Java: Solution.java requires `public class Solution`. If the LLM named
-    # the sole public class `Main` or another identifier, rename it to `Solution`.
-    if language == "java" and not re.search(r"\bclass\s+Solution\b", code):
-        code = re.sub(r"\bpublic\s+class\s+[A-Za-z_][A-Za-z0-9_]*\b", "public class Solution", code, count=1)
+    # 3. For awk/gawk/sed script files: strip bogus `#!/usr/bin/env awk '...'` or
+    # `awk '...'` / `sed -E '...'` CLI wrappers that LLMs sometimes emit instead of raw
+    # script rules for `awk -f` / `sed -Ef`.
+    if language in ("awk", "gawk", "sed"):
+        # Case A: `#!/usr/bin/env g?awk '...'` or `#!/usr/bin/awk -f`
+        wrapped_shebang = re.match(
+            r"^#!\s*/usr/bin/env\s+(?:g?awk|sed)\b(?:\s+-[A-Za-z]+)*\s+(['\"])([\s\S]*)\1\s*$",
+            code,
+        )
+        if wrapped_shebang:
+            code = wrapped_shebang.group(2).strip()
+        else:
+            # Strip plain shebang line (`#!/usr/bin/awk -f` or `#!/usr/bin/env awk`)
+            lines = code.splitlines()
+            if lines and re.match(r"^#!.*\b(?:g?awk|sed)\b", lines[0]):
+                code = "\n".join(lines[1:]).strip()
+            # Unwrap single-command `awk '...'` or `sed -E '...'`
+            wrapped_cli = re.match(
+                r"^(?:g?awk|sed)\b(?:\s+-[A-Za-z]+)*\s+(['\"])([\s\S]*)\1\s*$",
+                code,
+            )
+            if wrapped_cli:
+                code = wrapped_cli.group(2).strip()
+
+    # 4. For Java: strip `package ...;` declarations (which break `java Solution`) and
+    # ensure the entry class is named `Solution` even if declared `public class Main`
+    # or package-private `class Main`.
+    if language == "java":
+        code = re.sub(r"^\s*package\s+[A-Za-z0-9_.]+\s*;\s*\n?", "", code, flags=re.MULTILINE)
+        if not re.search(r"\bclass\s+Solution\b", code):
+            if re.search(r"\bpublic\s+class\s+[A-Za-z_][A-Za-z0-9_]*\b", code):
+                code = re.sub(
+                    r"\bpublic\s+class\s+[A-Za-z_][A-Za-z0-9_]*\b",
+                    "public class Solution",
+                    code,
+                    count=1,
+                )
+            else:
+                code = re.sub(
+                    r"\bclass\s+[A-Za-z_][A-Za-z0-9_]*\b",
+                    "class Solution",
+                    code,
+                    count=1,
+                )
 
     return code
+
+
+def _is_test_case_passed(
+    language_key: str,
+    *,
+    timed_out: bool,
+    exit_code: int | None,
+    stdout: str,
+    expected: str,
+    stderr: str,
+) -> bool:
+    """Evaluate pass/fail for a single test case.
+
+    For `bash` filter pipelines (e.g. `grep ...`), POSIX `grep` returns exit code 1
+    when zero lines match; accept exit code 1 when both expected and actual stdout
+    are empty and stderr is empty.
+    """
+    if timed_out:
+        return False
+    stdout_match = _normalize(stdout) == _normalize(expected)
+    if not stdout_match:
+        return False
+    if exit_code == 0:
+        return True
+    if (
+        language_key == "bash"
+        and exit_code == 1
+        and _normalize(expected) == ""
+        and _normalize(stdout) == ""
+        and not (stderr or "").strip()
+    ):
+        return True
+    return False
 
 
 def _build_batch_runner_script(
@@ -594,14 +672,14 @@ def run_against_test_cases_batch(
         for i, case in enumerate(test_cases):
             in_path = batch_dir / f"input_{i}.txt"
             in_path.write_text(case.get("input", ""), encoding="utf-8")
-            in_path.chmod(0o666)
+            in_path.chmod(0o444)
 
         script_path = batch_dir / "run_batch.sh"
         script_path.write_text(
             _build_batch_runner_script(key, runner, len(test_cases), timeout_seconds),
             encoding="utf-8",
         )
-        script_path.chmod(0o755)
+        script_path.chmod(0o555)
 
         total_timeout = (COMPILE_TIMEOUT_SECONDS if runner.compile_cmd else 5) + max(
             1, len(test_cases)
@@ -690,10 +768,13 @@ def run_against_test_cases_batch(
                 timed_out = False
                 exit_code = batch_run.exit_code
 
-            passed = (
-                not timed_out
-                and exit_code == 0
-                and _normalize(stdout_val) == _normalize(expected)
+            passed = _is_test_case_passed(
+                key,
+                timed_out=timed_out,
+                exit_code=exit_code,
+                stdout=stdout_val,
+                expected=expected,
+                stderr=stderr_val,
             )
             results.append(
                 TestCaseResult(
@@ -783,10 +864,13 @@ def run_against_test_cases(
                     or f"Docker failed to start container for image {runner.image!r} (exit 125)."
                 )
                 raise DockerNotAvailableError(err_msg)
-            passed = (
-                not run_result.timed_out
-                and run_result.exit_code == 0
-                and _normalize(run_result.stdout) == _normalize(expected)
+            passed = _is_test_case_passed(
+                key,
+                timed_out=run_result.timed_out,
+                exit_code=run_result.exit_code,
+                stdout=run_result.stdout,
+                expected=expected,
+                stderr=run_result.stderr,
             )
             results.append(
                 TestCaseResult(

@@ -46,6 +46,7 @@ class ChatOrchestrator:
         on_tool_log=None,
         allowed_subjects: set[str] | None = None,
         user_id: str | None = None,
+        user=None,
     ):
         self._on_text = on_text
         self._on_tool_start = on_tool_start
@@ -56,6 +57,7 @@ class ChatOrchestrator:
         # limited to these subjects (courses). user_id tags generated files.
         self._allowed_subjects = allowed_subjects
         self._user_id = user_id
+        self._user = user
         self._model = resolve_model_name(
             "KLYRA_CHAT_MODEL",
             "KLYRA_MODEL",
@@ -84,13 +86,17 @@ class ChatOrchestrator:
         self._executor = ToolExecutor(
             on_log_callback=self._on_tool_log,
             allowed_subjects=self._allowed_subjects,
+            user=self._user,
         )
 
         decls = get_all_declarations()
         func_decls = [types.FunctionDeclaration(**d) for d in decls]
         from klyra.chat.guardrails import build_subject_guardrail_instruction
 
-        sys_inst = SYSTEM_INSTRUCTION + build_subject_guardrail_instruction(self._allowed_subjects)
+        guardrail_inst = await asyncio.to_thread(
+            build_subject_guardrail_instruction, self._allowed_subjects
+        )
+        sys_inst = SYSTEM_INSTRUCTION + guardrail_inst
 
         self._config = types.GenerateContentConfig(
             system_instruction=sys_inst,
@@ -177,8 +183,10 @@ class ChatOrchestrator:
         for attempt in range(len(delays) + 1):
             emitted_any = False
             text_acc = ""
+            thought_parts: list = []
             raw_parts: list = []
             function_calls: list = []
+            last_text_sig = None
             try:
                 stream = await stream_fn(
                     model=self._model,
@@ -193,6 +201,8 @@ class ChatOrchestrator:
                     parts = getattr(content, "parts", None) or []
                     for part in parts:
                         if getattr(part, "thought", False):
+                            if isinstance(part, types.Part):
+                                thought_parts.append(part)
                             continue
                         if getattr(part, "function_call", None):
                             function_calls.append(part)
@@ -200,12 +210,17 @@ class ChatOrchestrator:
                         elif getattr(part, "text", None):
                             delta = part.text
                             text_acc += delta
+                            if getattr(part, "thought_signature", None) is not None:
+                                last_text_sig = getattr(part, "thought_signature")
                             emitted_any = True
                             if self._on_text:
                                 await _maybe_await(self._on_text(delta))
-                assembled_parts: list = []
+                assembled_parts: list = list(thought_parts)
                 if text_acc:
-                    assembled_parts.append(types.Part(text=text_acc))
+                    text_part_kwargs = {"text": text_acc}
+                    if last_text_sig is not None:
+                        text_part_kwargs["thought_signature"] = last_text_sig
+                    assembled_parts.append(types.Part(**text_part_kwargs))
                 assembled_parts.extend(raw_parts)
                 assembled_content = (
                     types.Content(role="model", parts=assembled_parts)
@@ -234,12 +249,22 @@ class ChatOrchestrator:
 
     @staticmethod
     def _extract_docx_text(fp: Path, max_chars: int = 60000) -> str:
-        """Extract plain text paragraphs from a .docx file using stdlib zipfile + XML."""
+        """Extract plain text paragraphs from a .docx file with zip-bomb and DTD protections."""
         import zipfile
         import xml.etree.ElementTree as ET
 
+        max_xml_bytes = 10 * 1024 * 1024
         with zipfile.ZipFile(fp) as zf:
-            xml_bytes = zf.read("word/document.xml")
+            info = zf.getinfo("word/document.xml")
+            if info.file_size > max_xml_bytes:
+                raise ValueError("DOCX XML payload exceeds maximum allowed uncompressed size (10 MB).")
+            with zf.open(info) as doc_stream:
+                xml_bytes = doc_stream.read(max_xml_bytes + 1)
+                if len(xml_bytes) > max_xml_bytes:
+                    raise ValueError("DOCX XML payload exceeds maximum allowed uncompressed size (10 MB).")
+        upper_head = xml_bytes[:4096].upper()
+        if b"<!ENTITY" in upper_head or b"<!DOCTYPE" in upper_head:
+            raise ValueError("DOCX XML contains disallowed DTD/ENTITY declarations.")
         root = ET.fromstring(xml_bytes)
         paragraphs: list[str] = []
         for p in root.iter():
@@ -374,7 +399,8 @@ class ChatOrchestrator:
                 "details in `notes` and enforce strict alignment with the subject's indexed syllabus."
             )
             if target_subjs:
-                syl_map = fetch_indexed_syllabus_context(
+                syl_map = await asyncio.to_thread(
+                    fetch_indexed_syllabus_context,
                     target_subjs,
                     query_text=effective_text,
                     max_concepts_per_subject=40,
@@ -480,11 +506,12 @@ class ChatOrchestrator:
 
     async def _emit_download_cards_from_text(self, text: str) -> None:
         """If the assistant's text mentions `/api/download/<subject>/<folder>` or `/files/<subject>/.../<name>.zip`,
-        resolve it on disk, tag file ownership, and emit a `.zip` file card."""
+        verify RBAC/ownership without mutating ownership and emit a `.zip` file card."""
         import re
-        from pathlib import Path
+        from klyra.storage import repo as _repo
         from klyra.web.routes.files import (
             _collect_prefix_bundle_files,
+            _docs_dir,
             _resolve_download_target,
         )
 
@@ -495,83 +522,85 @@ class ChatOrchestrator:
         for m in re.finditer(r"/files/([a-zA-Z0-9_-]+)/([a-zA-Z0-9_./-]+\.zip)", text):
             candidates.append((m.group(1).lower(), m.group(2).rstrip(".,;:)")))
 
-        docs_root = Path("docs").resolve()
-        for subj, folder in candidates:
-            subj_root = (docs_root / subj).resolve()
-            target = _resolve_download_target(subj, folder)
-            if target is not None and target.exists() and target.is_dir():
-                key = str(target.resolve())
-                if key in seen:
-                    continue
-                seen.add(key)
-                if self._user_id:
-                    for p in target.rglob("*"):
-                        if p.is_file():
-                            try:
-                                rel_p = p.resolve().relative_to(docs_root).as_posix()
-                                from klyra.storage import repo as _repo
+        if not candidates:
+            return
 
-                                _repo.set_file_owner(rel_p, self._user_id, subj)
-                            except Exception:
-                                pass
-                try:
-                    rel_to_subj = target.resolve().relative_to(subj_root).as_posix()
-                except ValueError:
-                    rel_to_subj = folder
-                await _maybe_await(
-                    self._on_file_link(
-                        name=f"{target.name}.zip",
-                        url=f"/api/download/{subj}/{rel_to_subj}",
-                        file_type=".zip",
-                    )
-                )
-            else:
-                prefix, bundle_files = _collect_prefix_bundle_files(subj, folder)
-                if not bundle_files:
-                    continue
-                key = f"{subj}:{prefix}"
-                if key in seen:
-                    continue
-                seen.add(key)
-                if self._user_id:
-                    for p in bundle_files:
-                        try:
-                            rel_p = p.resolve().relative_to(docs_root).as_posix()
-                            from klyra.storage import repo as _repo
+        def _can_emit_file(docs_root: Path, fp: Path) -> bool:
+            if self._allowed_subjects is None:
+                return True
+            try:
+                rel_p = fp.resolve().relative_to(docs_root).as_posix()
+            except ValueError:
+                return False
+            parts = rel_p.split("/")
+            if len(parts) > 2 and parts[1] == "generated":
+                owner = _repo.get_file_owner(rel_p)
+                if owner == _repo.ADMIN_ONLY_OWNER:
+                    return False
+                if owner is not None and owner != self._user_id:
+                    return False
+            return True
 
-                            _repo.set_file_owner(rel_p, self._user_id, subj)
-                        except Exception:
-                            pass
-                await _maybe_await(
-                    self._on_file_link(
-                        name=f"{prefix}.zip",
-                        url=f"/api/download/{subj}/{prefix}",
-                        file_type=".zip",
-                    )
-                )
+        def _collect_cards() -> list[tuple[str, str, str]]:
+            docs_root = _docs_dir().resolve()
+            cards: list[tuple[str, str, str]] = []
+            for subj, folder in candidates:
+                if self._allowed_subjects is not None and subj not in self._allowed_subjects:
+                    continue
+                subj_root = (docs_root / subj).resolve()
+                if not subj_root.is_relative_to(docs_root) or subj_root == docs_root:
+                    continue
+                target = _resolve_download_target(subj, folder)
+                if target is not None and target.exists() and target.is_dir():
+                    key = str(target.resolve())
+                    if key in seen:
+                        continue
+                    pkg_files = [p for p in target.rglob("*") if p.is_file()]
+                    if any(not _can_emit_file(docs_root, p) for p in pkg_files):
+                        continue
+                    seen.add(key)
+                    try:
+                        rel_to_subj = target.resolve().relative_to(subj_root).as_posix()
+                    except ValueError:
+                        rel_to_subj = folder
+                    cards.append((f"{target.name}.zip", f"/api/download/{subj}/{rel_to_subj}", ".zip"))
+                else:
+                    prefix, bundle_files = _collect_prefix_bundle_files(subj, folder)
+                    if not bundle_files:
+                        continue
+                    key = f"{subj}:{prefix}"
+                    if key in seen:
+                        continue
+                    if any(not _can_emit_file(docs_root, p) for p in bundle_files):
+                        continue
+                    seen.add(key)
+                    cards.append((f"{prefix}.zip", f"/api/download/{subj}/{prefix}", ".zip"))
+            return cards
+
+        for name, url, ftype in await asyncio.to_thread(_collect_cards):
+            await _maybe_await(self._on_file_link(name=name, url=url, file_type=ftype))
 
     async def _detect_files(self, tool_name, tool_args, message, since_time: float | None = None):
-        """Detect generated files and diagram images from tool results and send file links."""
+        """Detect newly generated files and diagram images from tool results and send file links."""
+        import re
         import time
-        from pathlib import Path
+        from klyra.storage import repo as _repo
+        from klyra.web.routes.files import _docs_dir
 
         subject = str(tool_args.get("subject", "")).strip().lower()
         if not subject:
             return
+        if self._allowed_subjects is not None and subject not in self._allowed_subjects:
+            return
 
         now = time.time()
-        # Use tool start time (with a 2s buffer) so files created in early CrewAI tasks
-        # (like question_generator diagrams & -qp.md) are never missed when later tasks take >60s.
         cutoff = (since_time - 2.0) if since_time is not None else (now - 180.0)
 
-        # Read-only tools shouldn't re-emit recently created files unless they are read_document on an image
         readonly_tools = {"list_documents", "get_subject_skill", "verify_coding_package"}
         if tool_name in readonly_tools:
             return
 
         if tool_name == "read_document":
-            # If the user asked to read/display a specific file or image, emit any referenced images
-            import re
             for m in re.finditer(r"!\[([^\]]*)\]\((/files/[^)]+|\.\.?/\.assets/[^)]+)\)", message or ""):
                 img_url = m.group(2)
                 if not img_url.startswith("/files/"):
@@ -589,117 +618,112 @@ class ChatOrchestrator:
                     )
             return
 
-        docs_dir = Path("docs") / subject / "generated"
-        if docs_dir.exists():
-            # 1. Detect coding package folders (for .zip download)
-            # Packages live under docs/<subject>/generated/coding/<pkg> (or nested problem-N)
-            # or directly under docs/<subject>/generated/<pkg>.
-            pkg_dirs: list[Path] = []
-            coding_root = docs_dir / "coding"
-            if coding_root.exists() and coding_root.is_dir():
-                for d in sorted(coding_root.iterdir()):
-                    if d.is_dir():
-                        pkg_dirs.append(d)
-            for d in sorted(docs_dir.iterdir()):
-                if d.is_dir() and d.name not in {"coding", "teaching"}:
-                    pkg_dirs.append(d)
+        def _scan_generated_cards() -> list[tuple[str, str, str]]:
+            cards: list[tuple[str, str, str]] = []
+            docs_base = _docs_dir()
+            if not (docs_base / subject).exists() and (Path("docs") / subject).exists():
+                docs_base = Path("docs")
+            docs_root = docs_base.resolve()
+            subj_root = (docs_base / subject).resolve()
+            if not subj_root.is_relative_to(docs_root) or subj_root == docs_root:
+                return cards
 
-            emitted_pkg_roots: list[Path] = []
-            target_pkg_name = str(tool_args.get("name", "")).strip().lower()
-            for d in pkg_dirs:
-                all_pkg_files = [p for p in d.rglob("*") if p.is_file()]
-                is_recent = (
-                    (target_pkg_name and d.name.lower() == target_pkg_name)
-                    or d.stat().st_mtime >= cutoff
-                    or any(p.stat().st_mtime >= cutoff for p in all_pkg_files)
-                )
-                if not is_recent:
-                    continue
-                emitted_pkg_roots.append(d.resolve())
-                # Tag ownership on all files inside the package so zip download RBAC succeeds
-                if self._user_id:
+            docs_dir = subj_root / "generated"
+            if docs_dir.exists():
+                pkg_dirs: list[Path] = []
+                coding_root = docs_dir / "coding"
+                if coding_root.exists() and coding_root.is_dir():
+                    for d in sorted(coding_root.iterdir()):
+                        if d.is_dir():
+                            pkg_dirs.append(d)
+                for d in sorted(docs_dir.iterdir()):
+                    if d.is_dir() and d.name not in {"coding", "teaching", "uploads"}:
+                        pkg_dirs.append(d)
+
+                emitted_pkg_roots: list[Path] = []
+                target_pkg_name = str(tool_args.get("name", "")).strip().lower()
+                for d in pkg_dirs:
+                    all_pkg_files = [p for p in d.rglob("*") if p.is_file()]
+                    is_recent = (
+                        (target_pkg_name and d.name.lower() == target_pkg_name)
+                        or d.stat().st_mtime >= cutoff
+                        or any(p.stat().st_mtime >= cutoff for p in all_pkg_files)
+                    )
+                    if not is_recent:
+                        continue
+                    foreign_owned = False
                     for p in all_pkg_files:
                         try:
-                            rel_p = p.relative_to(Path("docs")).as_posix()
-                            from klyra.storage import repo as _repo
-                            _repo.set_file_owner(rel_p, self._user_id, subject)
+                            rel_p = p.resolve().relative_to(docs_root).as_posix()
+                            existing_owner = _repo.get_file_owner(rel_p)
+                            if existing_owner is not None and (
+                                existing_owner == _repo.ADMIN_ONLY_OWNER
+                                or (self._user_id and existing_owner != self._user_id)
+                            ):
+                                foreign_owned = True
+                                break
+                            if self._user_id and existing_owner is None:
+                                _repo.set_file_owner(rel_p, self._user_id, subject, overwrite=False)
                         except Exception:
                             pass
-                rel_to_subject = d.relative_to(Path("docs") / subject).as_posix()
-                if self._on_file_link:
-                    await _maybe_await(
-                        self._on_file_link(
-                            name=f"{d.name}.zip",
-                            url=f"/api/download/{subject}/{rel_to_subject}",
-                            file_type=".zip",
-                        )
-                    )
+                    if foreign_owned and self._allowed_subjects is not None:
+                        continue
+                    emitted_pkg_roots.append(d.resolve())
+                    rel_to_subject = d.resolve().relative_to(subj_root).as_posix()
+                    cards.append((f"{d.name}.zip", f"/api/download/{subject}/{rel_to_subject}", ".zip"))
 
-            # 2. Detect individual top-level files (skip internal test_case/solution files inside zipped packages)
-            for f in sorted(docs_dir.rglob("*")):
-                if f.is_file() and f.stat().st_mtime >= cutoff:
-                    rel_path = f.relative_to(Path("docs"))
-                    # Tag ownership so other users can't read this file (RBAC)
-                    if self._user_id:
+                for f in sorted(docs_dir.rglob("*")):
+                    if f.is_file() and f.stat().st_mtime >= cutoff:
+                        f_resolved = f.resolve()
                         try:
-                            from klyra.storage import repo as _repo
-                            _repo.set_file_owner(rel_path.as_posix(), self._user_id, subject)
+                            rel_str = f_resolved.relative_to(docs_root).as_posix()
+                        except ValueError:
+                            continue
+                        existing_owner = None
+                        try:
+                            existing_owner = _repo.get_file_owner(rel_str)
+                            if self._user_id and existing_owner is None:
+                                _repo.set_file_owner(rel_str, self._user_id, subject, overwrite=False)
+                                existing_owner = self._user_id
                         except Exception:
                             pass
-                    # Skip internal structured JSON sidecar files in UI file cards
-                    if f.suffix.lower() == ".json":
-                        continue
-                    # Skip files inside a coding package directory that was already emitted as a .zip card
-                    f_resolved = f.resolve()
-                    if any(
-                        str(f_resolved).startswith(str(pkg_root) + "/")
-                        for pkg_root in emitted_pkg_roots
+                        if (
+                            self._allowed_subjects is not None
+                            and existing_owner is not None
+                            and existing_owner != self._user_id
+                        ):
+                            continue
+                        if f.suffix.lower() == ".json":
+                            continue
+                        if any(f_resolved.is_relative_to(pkg_root) for pkg_root in emitted_pkg_roots):
+                            continue
+                        cards.append((f.name, f"/files/{rel_str}", f.suffix.lower()))
+
+                bundle_name = str(
+                    tool_args.get("qp_name") or tool_args.get("session_name") or ""
+                ).strip()
+                if bundle_name:
+                    from klyra.utils.fs import slugify
+
+                    slug = slugify(bundle_name)
+                    cards.append((f"{slug}.zip", f"/api/download/{subject}/{slug}", ".zip"))
+
+            assets_gen_dir = subj_root / ".assets" / "generated"
+            if assets_gen_dir.exists():
+                image_exts = {".png", ".jpg", ".jpeg", ".svg", ".webp", ".gif"}
+                for img_file in sorted(assets_gen_dir.iterdir()):
+                    if (
+                        img_file.is_file()
+                        and img_file.suffix.lower() in image_exts
+                        and img_file.stat().st_mtime >= cutoff
                     ):
-                        continue
-                    if self._on_file_link:
-                        await _maybe_await(
-                            self._on_file_link(
-                                name=f.name,
-                                url=f"/files/{rel_path.as_posix()}",
-                                file_type=f.suffix.lower(),
-                            )
-                        )
+                        rel_str = img_file.resolve().relative_to(docs_root).as_posix()
+                        cards.append((img_file.name, f"/files/{rel_str}", img_file.suffix.lower()))
+            return cards
 
-            # 2b. Also emit a bundled .zip card when a Question Paper (`qp_name`) or Teaching Session (`session_name`) was generated/revised
-            bundle_name = str(
-                tool_args.get("qp_name") or tool_args.get("session_name") or ""
-            ).strip()
-            if bundle_name and self._on_file_link:
-                from klyra.utils.fs import slugify
-
-                slug = slugify(bundle_name)
-                await _maybe_await(
-                    self._on_file_link(
-                        name=f"{slug}.zip",
-                        url=f"/api/download/{subject}/{slug}",
-                        file_type=".zip",
-                    )
-                )
-
-        # 3. Detect newly generated diagram/graph images in docs/<subject>/.assets/generated/
-        assets_gen_dir = Path("docs") / subject / ".assets" / "generated"
-        if assets_gen_dir.exists():
-            image_exts = {".png", ".jpg", ".jpeg", ".svg", ".webp", ".gif"}
-            for img_file in sorted(assets_gen_dir.iterdir()):
-                if (
-                    img_file.is_file()
-                    and img_file.suffix.lower() in image_exts
-                    and img_file.stat().st_mtime >= cutoff
-                ):
-                    rel_path = img_file.relative_to(Path("docs"))
-                    if self._on_file_link:
-                        await _maybe_await(
-                            self._on_file_link(
-                                name=img_file.name,
-                                url=f"/files/{rel_path.as_posix()}",
-                                file_type=img_file.suffix.lower(),
-                            )
-                        )
+        if self._on_file_link:
+            for name, url, ftype in await asyncio.to_thread(_scan_generated_cards):
+                await _maybe_await(self._on_file_link(name=name, url=url, file_type=ftype))
 
     def get_history_summary(self) -> list[tuple[str, str]]:
         """Return chat history as [(role, text), ...] for display."""
@@ -709,7 +733,7 @@ class ChatOrchestrator:
             texts = []
             if hasattr(content, 'parts'):
                 for p in content.parts:
-                    if hasattr(p, 'text') and p.text:
+                    if hasattr(p, 'text') and p.text and not getattr(p, 'thought', False):
                         texts.append(p.text)
             if texts:
                 result.append((role, " ".join(texts)))

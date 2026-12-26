@@ -417,10 +417,11 @@ class DocumentParserTool(BaseTool):
                         )
 
                 manifest[key] = {"hash": file_hash, "chunks": len(chunks)}
+                fs.save_manifest(subject, manifest)
                 parsed.append(key)
                 if was_degraded:
                     degraded.append(key)
-    
+
             fs.save_manifest(subject, manifest)
 
             lines = [

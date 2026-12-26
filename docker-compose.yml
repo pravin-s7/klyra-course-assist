@@ -1,16 +1,19 @@
 # YAML anchor for common service configurations to adhere to DRY principles
 x-klyra-common: &klyra-common
   build: .
+  user: "${KLYRA_CONTAINER_USER:-klyra}"
+  group_add:
+    - "${DOCKER_GID:-999}"
   env_file:
     - .env
   environment:
     - HOME=/tmp
     - PYTHONPATH=/app/src
     - CREWAI_STORAGE_DIR=/tmp/crewai_storage
-    - CELERY_BROKER_URL=${CELERY_BROKER_URL:-redis://redis:6379/0}
-    - CELERY_RESULT_BACKEND=${CELERY_RESULT_BACKEND:-redis://redis:6379/0}
-    - DATABASE_URL=${DATABASE_URL:-postgresql://${POSTGRES_USER:-klyra}:${POSTGRES_PASSWORD:-klyrapass}@db:5432/${POSTGRES_DB:-klyradb}}
-    - QDRANT_URL=${QDRANT_URL:-http://qdrant:6333}
+    - CELERY_BROKER_URL=${DOCKER_CELERY_BROKER_URL:-redis://redis:6379/0}
+    - CELERY_RESULT_BACKEND=${DOCKER_CELERY_RESULT_BACKEND:-redis://redis:6379/0}
+    - DATABASE_URL=${DOCKER_DATABASE_URL:-postgresql+psycopg2://${POSTGRES_USER:-klyra}:${POSTGRES_PASSWORD:-klyrapass}@db:5432/${POSTGRES_DB:-klyradb}}
+    - QDRANT_URL=${DOCKER_QDRANT_URL:-http://qdrant:6333}
   volumes:
     - ./src:/app/src
     - ./docs:/app/docs
@@ -48,7 +51,7 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -62,7 +65,7 @@ services:
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-klyrapass}
       - POSTGRES_DB=${POSTGRES_DB:-klyradb}
     ports:
-      - "${DB_PORT:-5433}:5432"
+      - "127.0.0.1:${DB_PORT:-5433}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -74,12 +77,13 @@ services:
   qdrant:
     image: qdrant/qdrant:latest
     ports:
-      - "${QDRANT_PORT:-6333}:6333"
+      - "127.0.0.1:${QDRANT_PORT:-6333}:6333"
     volumes:
       - qdrant_data:/qdrant/storage
 
   cli:
     <<: *klyra-common
+    profiles: ["cli"]
     entrypoint: ["klyra"]
     depends_on:
       db:

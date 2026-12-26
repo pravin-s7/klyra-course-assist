@@ -1,4 +1,5 @@
 import os
+import threading
 from collections.abc import Callable
 from typing import Any
 from dotenv import load_dotenv
@@ -27,10 +28,10 @@ celery_app.conf.update(
 
 
 def dispatch_job(
-    task_name: str,
+    task_name: Any,
     job_id: str,
-    fn: Callable[..., Any],
-    original_fn: Callable[..., Any],
+    fn: Callable[..., Any] | None = None,
+    original_fn: Callable[..., Any] | None = None,
     **kwargs: Any,
 ) -> None:
     """Send `task_name` to the Celery worker via Redis in production/Docker Compose,
@@ -38,16 +39,29 @@ def dispatch_job(
     in tests, `CELERY_TASK_ALWAYS_EAGER` is enabled, or Redis is unreachable."""
     from klyra.services import job_store
 
+    # Allow callers like `dispatch_job(run_ingestion_task, job_id=..., ...)` where
+    # `task_name` is a Celery Task object rather than a string name.
+    resolved_task_name = getattr(task_name, "name", None) or str(task_name)
+    if fn is None and callable(task_name):
+        fn = lambda **kw: task_name(job_id=job_id, **kw)
+        original_fn = fn
+
     always_eager = os.environ.get("CELERY_TASK_ALWAYS_EAGER", "").strip().lower() in (
         "1",
         "true",
         "yes",
     )
-    if always_eager or fn is not original_fn:
-        job_store.run_job(job_id, lambda: fn(**kwargs))
+    if always_eager or (fn is not None and original_fn is not None and fn is not original_fn):
+        if fn is not None:
+            job_store.run_job(job_id, lambda: fn(**kwargs))
         return
 
     try:
-        celery_app.send_task(task_name, kwargs=dict(job_id=job_id, **kwargs))
+        celery_app.send_task(resolved_task_name, kwargs=dict(job_id=job_id, **kwargs))
     except Exception:
-        job_store.run_job(job_id, lambda: fn(**kwargs))
+        if fn is not None:
+            threading.Thread(
+                target=job_store.run_job,
+                args=(job_id, lambda: fn(**kwargs)),
+                daemon=True,
+            ).start()

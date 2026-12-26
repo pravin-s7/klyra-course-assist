@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Usage: python3 evaluation_script.py [path/to/student_solution.py]"""
-import os, shutil, subprocess, sys, tempfile
+import os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
+
+def _tc_sort_key(p: Path):
+    return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", p.name)]
 
 def show_diff(got: str, exp: str) -> None:
     with tempfile.NamedTemporaryFile("w", delete=False) as fg, tempfile.NamedTemporaryFile("w", delete=False) as fe:
@@ -26,7 +29,7 @@ for kind in ("public", "private"):
     bank = root / kind
     if not bank.is_dir():
         continue
-    for tc in sorted(bank.glob("test_case_*")):
+    for tc in sorted(bank.glob("test_case_*"), key=_tc_sort_key):
         if not tc.is_dir():
             continue
         total += 1
@@ -35,16 +38,20 @@ for kind in ("public", "private"):
         inp = in_file.read_text()
         exp = "\n".join(line.rstrip() for line in (tc / "output.txt").read_text().rstrip().splitlines())
         if psql_bin and any(k in inp.upper() for k in ("CREATE TABLE", "INSERT INTO", "DROP TABLE", "\\COPY")):
-            subprocess.run([psql_bin, "-U", os.environ.get("PGUSER", "postgres"), "-d", "postgres", "-q", "-f", str(in_file)], cwd=str(root), capture_output=True)
+            subprocess.run([psql_bin, "-U", os.environ.get("PGUSER", "postgres"), "-d", "postgres", "-q", "-f", str(in_file)], cwd=str(root), capture_output=True, timeout=15)
         env = dict(os.environ)
         env.setdefault("PGUSER", "postgres")
         env.setdefault("PGPASSWORD", "postgres")
         env.setdefault("PGHOST", "127.0.0.1")
         env.setdefault("PGPORT", "5432")
         env.setdefault("PGDATABASE", "postgres")
-        proc = subprocess.run([sys.executable, solution], input=inp, text=True, capture_output=True, cwd=str(root), env=env)
-        got = "\n".join(line.rstrip() for line in (proc.stdout or "").rstrip().splitlines())
-        status = "PASS" if got == exp and proc.returncode == 0 else "FAIL"
+        try:
+            proc = subprocess.run([sys.executable, solution], input=inp, text=True, capture_output=True, cwd=str(root), env=env, timeout=10)
+            got = "\n".join(line.rstrip() for line in (proc.stdout or "").rstrip().splitlines())
+            status = "PASS" if got == exp and proc.returncode == 0 else "FAIL"
+        except subprocess.TimeoutExpired:
+            got = "<TIMEOUT>"
+            status = "FAIL"
         print(f"{status} {tc.name} ({kind})", flush=True)
         if status == "FAIL":
             fail = 1

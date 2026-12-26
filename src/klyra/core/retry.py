@@ -102,9 +102,9 @@ def sdk_retry_options(
     ``KLYRA_LLM_RETRY_ATTEMPTS``.
     """
     if timeout_seconds is None:
-        timeout_seconds = float(os.environ.get("KLYRA_LLM_TIMEOUT_SECONDS", "30"))
+        timeout_seconds = float(os.environ.get("KLYRA_LLM_TIMEOUT_SECONDS", "180"))
     if retry_attempts is None:
-        retry_attempts = int(os.environ.get("KLYRA_LLM_RETRY_ATTEMPTS", "10"))
+        retry_attempts = int(os.environ.get("KLYRA_LLM_RETRY_ATTEMPTS", "3"))
 
     return {
         "timeout": int(timeout_seconds * 1000),

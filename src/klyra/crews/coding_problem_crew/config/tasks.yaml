@@ -79,15 +79,19 @@ create_coding_problems_task:
     layout, and course notation consistency and self-regenerates if any visual
     defect is detected.
 
-    **STEP 5 — INTERNAL REFERENCE SOLUTION (ALWAYS REQUIRED):**
+    **STEP 5 — INTERNAL REFERENCE SOLUTION & SELF-CHECK (ALWAYS REQUIRED):**
     You MUST always write a complete, runnable internal `reference_solution`
-    for every problem so `coding_problems_guardrail` and the grading package
-    can persist and validate it (you do not have a code execution tool, so the
-    validator will execute it next). The `include_reference` flag
+    for every problem and verify it against your draft public & private test
+    cases with `run_code` before calling `write_coding_package` so broken
+    scripts never reach the validator. The `include_reference` flag
     (`{include_reference}`) controls **ONLY** whether the solution is rendered
     into the student-facing `README.md` / `problems.md` — Klyra automatically
     hides it from student files when `include_reference` is `"no"`. Never
     leave the structured `reference_solution` field empty.
+    - For `bash` scripts ending in `grep`, append `|| true` when 0 matches are
+      valid expected output.
+    - For `awk` / `gawk` / `sed` files, pass ONLY raw script rules — NEVER wrap
+      them in `#!/usr/bin/env awk '...'` or shell single quotes!
 
     **STEP 6 — FILE PACKAGING:**
     ALWAYS call write_coding_package for this subject="{subject}" and

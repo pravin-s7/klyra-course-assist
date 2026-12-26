@@ -50,11 +50,15 @@ def can_read_generated_file(user: UserRecord, rel_path: str) -> bool:
     """rel_path is relative to docs/, e.g. 'dbms/generated/midterm.md'.
 
     Admins read everything. Instructors need the subject assigned AND
-    ownership of the generated file (unclaimed/legacy files are admin-only).
+    either ownership of the generated file or course-shared status (None).
+    Files revoked to ADMIN_ONLY_OWNER are restricted to admins.
     """
+    clean_rel = rel_path.replace("\\", "/").lstrip("/")
+    parts = [p for p in clean_rel.split("/") if p]
+    if ".." in parts:
+        return False
     if user.role == "admin":
         return True
-    parts = rel_path.split("/")
     if len(parts) < 2:
         return False
     if parts[0] == ".chat_uploads":
@@ -63,7 +67,9 @@ def can_read_generated_file(user: UserRecord, rel_path: str) -> bool:
     if not can_access_subject(user, subject):
         return False
     if len(parts) > 2 and parts[1] == "generated":
-        owner = repo.get_file_owner(rel_path)
+        owner = repo.get_file_owner("/".join(parts))
+        if owner == repo.ADMIN_ONLY_OWNER:
+            return False
         return owner is None or owner == user.id
     return True
 

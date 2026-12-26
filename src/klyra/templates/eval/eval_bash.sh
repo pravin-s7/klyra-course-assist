@@ -17,27 +17,35 @@ for arg in "$@"; do
     break
   fi
 done
+run_with_timeout() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 10s "$@"
+  else
+    "$@"
+  fi
+}
 run_solution_on_file() {
   local sol="$1"
   local infile="$2"
   local first_line=""
-  [[ -f "$sol" ]] && IFS= read -r first_line < "$sol" || true
+  [[ -f "$sol" ]] || return 127
+  IFS= read -r first_line < "$sol" || true
   if [[ "$sol" == *.sed ]] || [[ "$first_line" == "#!"*sed* ]] || [[ "$DEFAULT_RUNNER" == "sed" && "$sol" != *.sh && "$sol" != *.awk && "$sol" != *.gawk ]]; then
-    sed -Ef "$sol" < "$infile" 2>/dev/null || true
+    run_with_timeout sed -Ef "$sol" < "$infile" 2>/dev/null
   elif [[ "$sol" == *.gawk ]] || [[ "$first_line" == "#!"*gawk* ]]; then
-    gawk -f "$sol" < "$infile" 2>/dev/null || true
+    run_with_timeout gawk -f "$sol" < "$infile" 2>/dev/null
   elif [[ "$sol" == *.awk ]] || [[ "$first_line" == "#!"*awk* ]]; then
     if [[ "$DEFAULT_RUNNER" == "gawk" ]]; then
-      gawk -f "$sol" < "$infile" 2>/dev/null || true
+      run_with_timeout gawk -f "$sol" < "$infile" 2>/dev/null
     else
-      awk -f "$sol" < "$infile" 2>/dev/null || true
+      run_with_timeout awk -f "$sol" < "$infile" 2>/dev/null
     fi
   elif [[ "$DEFAULT_RUNNER" == "gawk" ]]; then
-    gawk -f "$sol" < "$infile" 2>/dev/null || true
+    run_with_timeout gawk -f "$sol" < "$infile" 2>/dev/null
   elif [[ "$DEFAULT_RUNNER" == "awk" ]]; then
-    awk -f "$sol" < "$infile" 2>/dev/null || true
+    run_with_timeout awk -f "$sol" < "$infile" 2>/dev/null
   else
-    bash "$sol" < "$infile" 2>/dev/null || true
+    run_with_timeout bash "$sol" < "$infile" 2>/dev/null
   fi
 }
 fail=0
@@ -51,15 +59,20 @@ run_bank() {
   local kind=$1
   local dir="$ROOT/$kind"
   [[ -d "$dir" ]] || return 0
-  for tc in "$dir"/test_case_*; do
+  local tc_list=()
+  while IFS= read -r d; do
+    [[ -n "$d" ]] && tc_list+=("$d")
+  done < <(find "$dir" -mindepth 1 -maxdepth 1 -type d -name 'test_case_*' | sort -V)
+  for tc in "${tc_list[@]}"; do
     [[ -d "$tc" ]] || continue
     total=$((total + 1))
     if [[ "$kind" == "public" ]]; then pub_total=$((pub_total + 1)); else priv_total=$((priv_total + 1)); fi
-    local got
-    got=$(run_solution_on_file "$SOLUTION" "$tc/input.txt")
+    local got=""
+    local rc=0
+    got=$(run_solution_on_file "$SOLUTION" "$tc/input.txt") || rc=$?
     local exp
     exp=$(cat "$tc/output.txt")
-    if [[ "$(printf '%s' "$got" | sed 's/[[:space:]]*$//')" == "$(printf '%s' "$exp" | sed 's/[[:space:]]*$//')" ]]; then
+    if [[ $rc -eq 0 && "$(printf '%s' "$got" | sed 's/[[:space:]]*$//')" == "$(printf '%s' "$exp" | sed 's/[[:space:]]*$//')" ]]; then
       echo "PASS $(basename "$tc") ($kind)"
       passed=$((passed + 1))
       if [[ "$kind" == "public" ]]; then pub_passed=$((pub_passed + 1)); else priv_passed=$((priv_passed + 1)); fi

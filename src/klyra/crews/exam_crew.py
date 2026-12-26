@@ -66,10 +66,30 @@ def _reviewer_tools() -> list:
     ]
 
 
+class SolverCodeScratchpadTool(RunCodeTool):
+    """Optional Docker scratchpad tailored for Question Paper verification."""
+
+    name: str = "run_code"
+    description: str = (
+        "OPTIONAL computational scratchpad that compiles/runs self-contained Python, C, C++, "
+        "Java, Bash, SQL, or PostgreSQL snippets inside an isolated Docker container to "
+        "double-check numerical math, algorithm outputs, or SQL query results. "
+        "IMPORTANT EXAM SOLVER RULES: "
+        "(1) NEVER pass raw course pseudocode (e.g. CT Procedure/foreach/first/rest), Relational "
+        "Algebra, TRC/DRC, ARIES logs, or incomplete code fragments missing external boilerplate "
+        "directly to `run_code` — trace those using course rules (or write a pure Python helper "
+        "calculator only for arithmetic). "
+        "(2) For questions that INTENTIONALLY contain buggy code or ask which option has valid/"
+        "invalid syntax or raises an error, a compiler/SQL/syntax error from `run_code` CONFIRMS "
+        "that option is invalid or throws an error — NEVER flag the question as broken/ambiguous "
+        "because an intentionally buggy snippet failed to compile!"
+    )
+
+
 def _solver_tools() -> list:
     return [
         *_reviewer_tools(),
-        RunCodeTool(),
+        SolverCodeScratchpadTool(),
     ]
 
 
@@ -145,7 +165,7 @@ class GenerationCrew:
     def finalize_review_task(self) -> Task:
         return KlyraTask(
             config=self.tasks_config["finalize_review_task"],  # type: ignore[index]
-            context=[self.discrepancy_review_task(), self.solve_verify_task()],
+            context=[self.create_qp_task(), self.discrepancy_review_task(), self.solve_verify_task()],
             output_pydantic=FinalReviewSummaryOutput,
             guardrail=final_summary_guardrail,
             output_file="docs/{subject}/generated/{qp_name}-final-summary.md",
@@ -159,6 +179,7 @@ class GenerationCrew:
             tasks=self.tasks,
             process=Process.sequential,
             verbose=True,
+            memory=False,
             embedder=default_embedder(),
         )
 
@@ -236,7 +257,11 @@ class RevisionCrew:
     def finalize_revised_review_task(self) -> Task:
         return KlyraTask(
             config=self.tasks_config["finalize_revised_review_task"],  # type: ignore[index]
-            context=[self.discrepancy_review_revised_task(), self.solve_verify_revised_task()],
+            context=[
+                self.revise_qp_task(),
+                self.discrepancy_review_revised_task(),
+                self.solve_verify_revised_task(),
+            ],
             output_pydantic=FinalReviewSummaryOutput,
             guardrail=final_summary_guardrail,
             output_file="docs/{subject}/generated/{qp_name}-final-summary-revised.md",

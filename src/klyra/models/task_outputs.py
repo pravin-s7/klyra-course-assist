@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from typing import Literal
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 # ============================================================================
@@ -160,7 +160,17 @@ class DiscrepancyReportOutput(BaseModel):
     @classmethod
     def _normalize_overall(cls, v: object) -> str:
         s = str(v or "PASS").strip().upper()
-        return "NEEDS_REVISION" if "REV" in s or "FAIL" in s or "DISC" in s else "PASS"
+        if any(tok in s for tok in ("REV", "FAIL", "DISC", "ISSUE", "ERR", "NOT_PASS", "NOT PASS", "REJECT")):
+            return "NEEDS_REVISION"
+        return "PASS"
+
+    @model_validator(mode="after")
+    def _enforce_status_consistency(self) -> "DiscrepancyReportOutput":
+        if not self.mix_compliance.is_compliant or any(
+            qr.status == "DISCREPANCY" for qr in self.question_reviews
+        ):
+            self.overall_status = "NEEDS_REVISION"
+        return self
 
 
 class WorkedSolution(BaseModel):
@@ -218,7 +228,9 @@ class QuestionVerdict(BaseModel):
     @classmethod
     def _normalize_verdict(cls, v: object) -> str:
         s = str(v or "OK").strip().upper()
-        return "NEEDS_REVISION" if "REV" in s or "FAIL" in s or "DISC" in s else "OK"
+        if any(tok in s for tok in ("REV", "FAIL", "DISC", "ISSUE", "ERR", "REJECT", "NOT_OK", "NOT OK")):
+            return "NEEDS_REVISION"
+        return "OK"
 
 
 class FinalReviewSummaryOutput(BaseModel):
@@ -241,7 +253,30 @@ class FinalReviewSummaryOutput(BaseModel):
     @classmethod
     def _normalize_overall(cls, v: object) -> str:
         s = str(v or "APPROVED").strip().upper()
-        return "NEEDS_REVISION" if "REV" in s or "FAIL" in s or "REJECT" in s else "APPROVED"
+        if any(
+            tok in s
+            for tok in (
+                "NOT_APPROVED",
+                "NOT APPROVED",
+                "DISAPPROVED",
+                "UNAPPROVED",
+                "UNSATISFACTORY",
+                "REV",
+                "FAIL",
+                "REJECT",
+                "DISC",
+                "ISSUE",
+                "ERR",
+            )
+        ):
+            return "NEEDS_REVISION"
+        return "APPROVED"
+
+    @model_validator(mode="after")
+    def _enforce_verdict_consistency(self) -> "FinalReviewSummaryOutput":
+        if any(v.verdict == "NEEDS_REVISION" for v in self.verdicts):
+            self.overall_verdict = "NEEDS_REVISION"
+        return self
 
 
 # ============================================================================
@@ -353,6 +388,12 @@ class CodingDiscrepancyReportOutput(BaseModel):
     def _normalize_overall(cls, v: object) -> str:
         return DiscrepancyReportOutput._normalize_overall(v)
 
+    @model_validator(mode="after")
+    def _enforce_status_consistency(self) -> "CodingDiscrepancyReportOutput":
+        if any(pr.status == "DISCREPANCY" for pr in self.problem_reviews):
+            self.overall_status = "NEEDS_REVISION"
+        return self
+
 
 class ValidatedProblemResult(BaseModel):
     """Validated coding problem with verified reference solution and public/private test suites."""
@@ -458,6 +499,12 @@ class CodingFinalSummaryOutput(BaseModel):
     @classmethod
     def _normalize_overall(cls, v: object) -> str:
         return FinalReviewSummaryOutput._normalize_overall(v)
+
+    @model_validator(mode="after")
+    def _enforce_verdict_consistency(self) -> "CodingFinalSummaryOutput":
+        if any(pv.verdict == "NEEDS_REVISION" for pv in self.problem_verdicts):
+            self.overall_verdict = "NEEDS_REVISION"
+        return self
 
 
 # ============================================================================

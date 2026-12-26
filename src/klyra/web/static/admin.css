@@ -1072,8 +1072,12 @@ dialog:modal {
 dialog::backdrop {
     overflow: hidden;
     overscroll-behavior: contain;
-    background-color: rgba(2, 6, 23, 0.68);
+    background-color: rgba(0, 0, 0, 0.72);
     backdrop-filter: blur(5px);
+}
+
+[data-theme="light"] dialog::backdrop {
+    background-color: rgba(0, 0, 0, 0.45);
 }
 
 .detail-modal {

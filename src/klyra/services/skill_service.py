@@ -15,16 +15,36 @@ _FRONTMATTER_RE = re.compile(r"\A---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|$)(.*)\Z", 
 _HEADING_RE = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
 
 
-def _extract_markdown_sections(markdown_body: str) -> dict[str, str]:
-    """Split a Markdown document by level-2 headings (`## Heading`)."""
-    sections: dict[str, str] = {}
+def _extract_markdown_sections_ordered(markdown_body: str) -> tuple[str, list[tuple[str, str]]]:
+    """Return `(preamble_without_h1, [(original_heading, content), ...])` split by `## ` headings."""
     matches = list(_HEADING_RE.finditer(markdown_body))
+    if not matches:
+        # Pure freeform skill.md with no `##` headings: strip leading `# H1` if present
+        lines = markdown_body.strip().splitlines()
+        if lines and lines[0].lstrip().startswith("# ") and not lines[0].lstrip().startswith("## "):
+            lines = lines[1:]
+        return "\n".join(lines).strip(), []
+
+    raw_preamble = markdown_body[: matches[0].start()].strip()
+    preamble_lines = [
+        ln for ln in raw_preamble.splitlines()
+        if not (ln.lstrip().startswith("# ") and not ln.lstrip().startswith("## "))
+    ]
+    preamble = "\n".join(preamble_lines).strip()
+
+    ordered: list[tuple[str, str]] = []
     for idx, match in enumerate(matches):
-        title = match.group(1).strip().lower()
+        heading = match.group(1).strip()
         start = match.end()
         end = matches[idx + 1].start() if idx + 1 < len(matches) else len(markdown_body)
-        sections[title] = markdown_body[start:end].strip()
-    return sections
+        ordered.append((heading, markdown_body[start:end].strip()))
+    return preamble, ordered
+
+
+def _extract_markdown_sections(markdown_body: str) -> dict[str, str]:
+    """Split a Markdown document by level-2 headings (`## Heading`)."""
+    _, ordered = _extract_markdown_sections_ordered(markdown_body)
+    return {heading.lower(): content for heading, content in ordered}
 
 
 def _generic_subject_skill(subject: str) -> SubjectSkillConfig:
@@ -104,9 +124,19 @@ def render_subject_skill_markdown(config: SubjectSkillConfig) -> str:
         f"## Domain & Pedagogical Rules\n{config.domain_pedagogical_rules.strip()}\n\n"
         f"## Diagram & Visual Conventions\n{config.diagram_visual_conventions.strip()}\n\n"
         f"## Question Paper Output Format\n{config.qp_output_format_rules.strip()}\n\n"
-        f"## Answer Key Output Format\n{config.answer_key_output_format_rules.strip()}\n\n"
-        f"## Coding Problem Output Format\n{config.coding_output_format_rules.strip()}\n\n"
+        + (
+            f"## LaTeX Output Format\n{config.latex_output_format_rules.strip()}\n\n"
+            if config.latex_output_format_rules.strip()
+            else ""
+        )
+        + f"## Answer Key Output Format\n{config.answer_key_output_format_rules.strip()}\n\n"
+        + f"## Coding Problem Output Format\n{config.coding_output_format_rules.strip()}\n\n"
         f"## Teaching Material Output Format\n{config.teaching_output_format_rules.strip()}\n"
+        + (
+            f"\n{config.custom_instructions.strip()}\n"
+            if config.custom_instructions.strip()
+            else ""
+        )
     )
     return f"---\n{yaml_block}\n---\n\n{body}"
 
@@ -140,14 +170,19 @@ def parse_subject_skill(
         if isinstance(loaded, dict):
             frontmatter = loaded
 
-    sections = _extract_markdown_sections(markdown_body)
+    preamble_prose, ordered_sections = _extract_markdown_sections_ordered(markdown_body)
+    matched_indices: set[int] = set()
 
     def _find_section(*keywords: str, default: str = "") -> str:
-        for title, content in sections.items():
-            if all(k in title for k in keywords):
+        for idx, (orig_title, content) in enumerate(ordered_sections):
+            low = orig_title.lower()
+            if all(k in low for k in keywords):
+                matched_indices.add(idx)
                 return content
-        for title, content in sections.items():
-            if any(k in title for k in keywords):
+        for idx, (orig_title, content) in enumerate(ordered_sections):
+            low = orig_title.lower()
+            if any(k in low for k in keywords):
+                matched_indices.add(idx)
                 return content
         return default
 
@@ -157,6 +192,38 @@ def parse_subject_skill(
         if isinstance(output_formats_raw, dict)
         else default_cfg.output_formats
     )
+
+    domain_rules = _find_section(
+        "domain", "pedagogical", default=default_cfg.domain_pedagogical_rules
+    )
+    diagram_rules = _find_section(
+        "diagram", "visual", default=default_cfg.diagram_visual_conventions
+    )
+    qp_rules = _find_section(
+        "question paper", default=default_cfg.qp_output_format_rules
+    )
+    latex_rules = _find_section(
+        "latex", default=default_cfg.latex_output_format_rules
+    )
+    answer_rules = _find_section(
+        "answer key", default=default_cfg.answer_key_output_format_rules
+    )
+    coding_rules = _find_section(
+        "coding", default=default_cfg.coding_output_format_rules
+    )
+    teaching_rules = _find_section(
+        "teaching", default=default_cfg.teaching_output_format_rules
+    )
+
+    # Capture ALL freeform prose (preamble or no-heading skill.md) AND any custom `##` sections
+    # so instructors are never forced to use rigid Markdown headings.
+    custom_chunks: list[str] = []
+    if preamble_prose:
+        custom_chunks.append(preamble_prose)
+    for idx, (orig_title, content) in enumerate(ordered_sections):
+        if idx not in matched_indices and content:
+            custom_chunks.append(f"## {orig_title}\n{content}")
+    custom_instructions = "\n\n".join(custom_chunks).strip()
 
     return SubjectSkillConfig(
         subject_id=str(frontmatter.get("subject_id") or default_cfg.subject_id),
@@ -185,24 +252,14 @@ def parse_subject_skill(
             )
         ),
         output_formats=output_formats,
-        domain_pedagogical_rules=_find_section(
-            "domain", "pedagogical", default=default_cfg.domain_pedagogical_rules
-        ),
-        diagram_visual_conventions=_find_section(
-            "diagram", "visual", default=default_cfg.diagram_visual_conventions
-        ),
-        qp_output_format_rules=_find_section(
-            "question paper", default=default_cfg.qp_output_format_rules
-        ),
-        answer_key_output_format_rules=_find_section(
-            "answer key", default=default_cfg.answer_key_output_format_rules
-        ),
-        coding_output_format_rules=_find_section(
-            "coding", default=default_cfg.coding_output_format_rules
-        ),
-        teaching_output_format_rules=_find_section(
-            "teaching", default=default_cfg.teaching_output_format_rules
-        ),
+        domain_pedagogical_rules=domain_rules,
+        diagram_visual_conventions=diagram_rules,
+        qp_output_format_rules=qp_rules,
+        latex_output_format_rules=latex_rules,
+        answer_key_output_format_rules=answer_rules,
+        coding_output_format_rules=coding_rules,
+        teaching_output_format_rules=teaching_rules,
+        custom_instructions=custom_instructions,
         raw_markdown=raw_text,
     )
 
@@ -262,10 +319,18 @@ def build_skill_prompt_inputs(subject: str, root: Path = DOCS_ROOT) -> dict[str,
         "- Maintain 100% symbol and notation consistency between the question text, code/pseudocode, options, answer key, and generated diagram (`latex_body` and `ground_truth`)."
     )
 
+    custom_block = (
+        f"\nCUSTOM INSTRUCTOR STYLE, WRITING & QUESTION GUIDELINES (FOLLOW CLOSELY):\n"
+        f"{skill.custom_instructions}\n"
+        if skill.custom_instructions.strip()
+        else ""
+    )
+
     subject_skill_rules = (
         f"Subject: {skill.display_name} ({skill.subject_id}) | Domain: {skill.domain}\n"
         f"Allowed Question Types: {', '.join(skill.allowed_question_types)}\n"
         f"Strict Syllabus Grounding: {skill.strict_syllabus_grounding}\n"
+        f"{custom_block}"
         f"Domain & Pedagogical Rules:\n{skill.domain_pedagogical_rules}\n"
         f"{realistic_data_mandate}\n"
         f"{course_notation_mandate}"
@@ -284,17 +349,29 @@ def build_skill_prompt_inputs(subject: str, root: Path = DOCS_ROOT) -> dict[str,
         f"{universal_diagram_quality_mandate}"
     )
 
+    latex_format_block = (
+        f"\nLaTeX Output Format Rules:\n{skill.latex_output_format_rules}"
+        if skill.latex_output_format_rules.strip()
+        else ""
+    )
+
     subject_qp_format = (
         f"QP Style: {fmt.qp_style} | Option Labels: {fmt.option_label_style} | "
         f"Group By Section: {fmt.group_by_section} | "
         f"Include Marks: {fmt.include_marks_per_question} ({marks_str}) | "
         f"Required Context Blocks: {req_blocks}\n"
         f"{skill.qp_output_format_rules}"
+        f"{latex_format_block}"
     )
 
     subject_answer_key_format = (
         f"Answer Key Style: {fmt.answer_key_style}\n"
         f"{skill.answer_key_output_format_rules}"
+        + (
+            f"\nInstructor Custom Style & Answer Notes:\n{skill.custom_instructions}"
+            if skill.custom_instructions.strip()
+            else ""
+        )
     )
 
     subject_coding_format = (

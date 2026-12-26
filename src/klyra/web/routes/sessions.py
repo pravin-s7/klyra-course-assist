@@ -17,6 +17,16 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 ACTIVE_SESSIONS: dict[str, dict] = {}
+_MAX_ACTIVE_SESSIONS = 128
+
+
+def register_active_session(session_id: str, session_data: dict) -> None:
+    """Insert or refresh an active in-memory session with bounded LRU-style eviction."""
+    ACTIVE_SESSIONS.pop(session_id, None)
+    ACTIVE_SESSIONS[session_id] = session_data
+    while len(ACTIVE_SESSIONS) > _MAX_ACTIVE_SESSIONS:
+        oldest_sid = next(iter(ACTIVE_SESSIONS))
+        ACTIVE_SESSIONS.pop(oldest_sid, None)
 
 
 class SessionUpdateRequest(BaseModel):

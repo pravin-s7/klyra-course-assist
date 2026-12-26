@@ -5,7 +5,9 @@ import asyncio
 from datetime import datetime, timezone
 import json
 import logging
+import os
 import struct
+from urllib.parse import urlsplit
 
 
 def _utc_now() -> str:
@@ -20,6 +22,7 @@ from klyra.web.routes.sessions import (
     ACTIVE_SESSIONS,
     _load_session_from_db,
     _save_session_to_db,
+    register_active_session,
 )
 from klyra.web.routes.ws_voice import _run_voice_session, _sanitize, _stop_voice
 
@@ -54,9 +57,35 @@ def _format_chat_error(exc: Exception) -> str:
     return f"⚠️ **Error generating response:** `{raw[:300]}`"
 
 
+def _is_allowed_ws_origin(ws: WebSocket) -> bool:
+    """Validate browser `Origin` header against `Host` or `KLYRA_ALLOWED_ORIGINS` to prevent CSWSH."""
+    origin = (ws.headers.get("origin") or "").strip()
+    if not origin:
+        # Non-browser CLI / TestClient connections do not send Origin
+        return True
+    configured = [
+        o.strip().rstrip("/").lower()
+        for o in os.environ.get("KLYRA_ALLOWED_ORIGINS", "").split(",")
+        if o.strip()
+    ]
+    if configured and origin.rstrip("/").lower() in configured:
+        return True
+    try:
+        parsed = urlsplit(origin)
+        origin_host = (parsed.netloc or "").lower()
+    except Exception:
+        return False
+    req_host = (ws.headers.get("host") or "").strip().lower()
+    return bool(origin_host and req_host and origin_host == req_host)
+
+
 @router.websocket("/ws")
 async def websocket_chat(ws: WebSocket, session_id: str = None):
-    """Handle a single chat/voice session over WebSocket (auth required)."""
+    """Handle a single chat/voice session over WebSocket (auth + Origin required)."""
+    if not _is_allowed_ws_origin(ws):
+        await ws.close(code=1008)
+        return
+
     user = websocket_user(ws)
     if user is None:
         await ws.close(code=4401)
@@ -97,7 +126,26 @@ async def websocket_chat(ws: WebSocket, session_id: str = None):
             title = (title[:30] + "...") if len(title) > 30 else title
             _save_session_to_db(session_id, user.id, title, orchestrator, chat_history_for_voice)
 
-    turn_state = {"emitted_text": False}
+    async def _async_save():
+        await asyncio.to_thread(_sync_save)
+
+    session_data: dict | None = ACTIVE_SESSIONS.get(session_id) if session_id else None
+    if session_data is not None:
+        ws_ref = session_data.setdefault("ws_ref", {"ws": None})
+        ws_ref["ws"] = ws
+        turn_state = session_data.setdefault("turn_state", {"emitted_text": False})
+    else:
+        ws_ref = {"ws": ws}
+        turn_state = {"emitted_text": False}
+
+    async def _safe_ws_send(payload: dict) -> None:
+        cur_ws = ws_ref.get("ws")
+        if cur_ws is None:
+            return
+        try:
+            await cur_ws.send_json(payload)
+        except Exception as send_exc:
+            logger.debug("WebSocket send skipped (client disconnected): %s", send_exc)
 
     async def on_text(text: str):
         if not text:
@@ -113,31 +161,28 @@ async def websocket_chat(ws: WebSocket, session_id: str = None):
             chat_history_for_voice[-1]["timestamp"] = ts
         else:
             chat_history_for_voice.append({"type": "klyra_text", "text": text, "timestamp": ts})
-        await ws.send_json({"type": "klyra_text", "text": text, "timestamp": ts})
+        await _safe_ws_send({"type": "klyra_text", "text": text, "timestamp": ts})
 
     async def on_tool_start(name: str, args: dict):
         event = {"type": "tool_start", "tool": name, "args": _sanitize(args), "timestamp": _utc_now()}
         chat_history_for_voice.append(event)
-        await ws.send_json(event)
-        _sync_save()
+        await _safe_ws_send(event)
+        await _async_save()
 
     async def on_tool_done(name: str, status: str, message: str):
         event = {"type": "tool_done", "tool": name, "status": status, "message": message[:500], "timestamp": _utc_now()}
         chat_history_for_voice.append(event)
-        await ws.send_json(event)
-        _sync_save()
+        await _safe_ws_send(event)
+        await _async_save()
 
     async def on_file_link(name: str, url: str, file_type: str):
         event = {"type": "file_link", "name": name, "url": url, "file_type": file_type, "timestamp": _utc_now()}
         chat_history_for_voice.append(event)
-        await ws.send_json(event)
-        _sync_save()
+        await _safe_ws_send(event)
+        await _async_save()
 
     async def on_tool_log(name: str, text: str):
-        try:
-            await ws.send_json({"type": "tool_log", "tool": name, "text": text})
-        except Exception as e:
-            logger.debug(f"Failed to send tool log: {e}")
+        await _safe_ws_send({"type": "tool_log", "tool": name, "text": text})
 
     if session_id:
         if session_id in ACTIVE_SESSIONS:
@@ -145,7 +190,7 @@ async def websocket_chat(ws: WebSocket, session_id: str = None):
             orchestrator = session_data["orchestrator"]
             chat_history_for_voice = session_data["history"]
         else:
-            db_data = _load_session_from_db(session_id)
+            db_data = await asyncio.to_thread(_load_session_from_db, session_id)
             if db_data:
                 chat_history_for_voice = db_data.get("ui_history", [])
                 orchestrator = ChatOrchestrator(
@@ -156,24 +201,35 @@ async def websocket_chat(ws: WebSocket, session_id: str = None):
                     on_tool_log=on_tool_log,
                     allowed_subjects=allowed_subjects,
                     user_id=user.id,
+                    user=user,
                 )
                 await orchestrator.initialize()
                 orchestrator.load_from_dict(db_data.get("gemini_history", {}))
-                ACTIVE_SESSIONS[session_id] = {
+                session_data = {
                     "orchestrator": orchestrator,
                     "history": chat_history_for_voice,
+                    "ws_ref": ws_ref,
+                    "turn_state": turn_state,
+                    "running_task": None,
                 }
+                register_active_session(session_id, session_data)
 
     if session_id and session_id in ACTIVE_SESSIONS:
+        session_data = ACTIVE_SESSIONS[session_id]
         orchestrator._on_text = on_text
         orchestrator._on_tool_start = on_tool_start
         orchestrator._on_tool_done = on_tool_done
         orchestrator._on_file_link = on_file_link
         orchestrator._on_tool_log = on_tool_log
+        orchestrator._allowed_subjects = allowed_subjects
+        orchestrator._user_id = user.id
+        orchestrator._user = user
         if orchestrator._executor:
             orchestrator._executor.on_log_callback = on_tool_log
+            orchestrator._executor.allowed_subjects = allowed_subjects
+            orchestrator._executor.user = user
 
-        for event in chat_history_for_voice:
+        for event in list(chat_history_for_voice):
             if isinstance(event, (list, tuple)):
                 role, text = event
                 if role == "user":
@@ -192,14 +248,21 @@ async def websocket_chat(ws: WebSocket, session_id: str = None):
             on_tool_log=on_tool_log,
             allowed_subjects=allowed_subjects,
             user_id=user.id,
+            user=user,
         )
         await orchestrator.initialize()
         if session_id:
-            ACTIVE_SESSIONS[session_id] = {
+            session_data = {
                 "orchestrator": orchestrator,
                 "history": chat_history_for_voice,
+                "ws_ref": ws_ref,
+                "turn_state": turn_state,
+                "running_task": None,
             }
-    text_session_task = None
+            register_active_session(session_id, session_data)
+    text_session_task: asyncio.Task | None = (
+        session_data.get("running_task") if session_data is not None else None
+    )
 
     try:
         while True:
@@ -212,9 +275,11 @@ async def websocket_chat(ws: WebSocket, session_id: str = None):
                         if not hasattr(ws, "_audio_bytes"):
                             ws._audio_bytes = 0
                             ws._audio_sum = 0
-                        ws._audio_bytes += len(audio_data)
-                        shorts = struct.unpack(f"<{len(audio_data)//2}h", audio_data)
-                        ws._audio_sum += sum(abs(x) for x in shorts)
+                        even_len = len(audio_data) & ~1
+                        if even_len:
+                            ws._audio_bytes += even_len
+                            shorts = struct.unpack(f"<{even_len // 2}h", audio_data[:even_len])
+                            ws._audio_sum += sum(abs(x) for x in shorts)
 
                         if ws._audio_bytes > 16000 * 2:
                             avg = ws._audio_sum / (ws._audio_bytes / 2)
@@ -286,6 +351,22 @@ async def websocket_chat(ws: WebSocket, session_id: str = None):
                     if voice_session_ref["active"]:
                         await _stop_voice(voice_session_task, voice_session_ref)
 
+                    # Serialize turns: cancel any in-flight text task before starting a new one
+                    active_task = (
+                        session_data.get("running_task")
+                        if session_data is not None
+                        else text_session_task
+                    )
+                    if active_task and not active_task.done():
+                        active_task.cancel()
+                        try:
+                            await active_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                    text_session_task = None
+                    if session_data is not None:
+                        session_data["running_task"] = None
+
                     user_event = {
                         "type": "user_transcript",
                         "text": user_text,
@@ -302,7 +383,7 @@ async def websocket_chat(ws: WebSocket, session_id: str = None):
                         len(stored_attachments),
                         user_text[:120],
                     )
-                    _sync_save()
+                    await _async_save()
 
                     async def process_chat(text, atts):
                         turn_state["emitted_text"] = False
@@ -329,20 +410,31 @@ async def websocket_chat(ws: WebSocket, session_id: str = None):
                         finally:
                             tc_event = {"type": "turn_complete", "timestamp": _utc_now()}
                             chat_history_for_voice.append(tc_event)
-                            try:
-                                await ws.send_json(tc_event)
-                            except Exception:
-                                pass
-                            _sync_save()
+                            await _safe_ws_send(tc_event)
+                            if (
+                                session_data is not None
+                                and session_data.get("running_task") is asyncio.current_task()
+                            ):
+                                session_data["running_task"] = None
+                            await _async_save()
 
                     text_session_task = asyncio.create_task(
                         process_chat(user_text, model_attachments)
                     )
+                    if session_data is not None:
+                        session_data["running_task"] = text_session_task
 
                 elif msg_type == "chat_stop":
-                    if text_session_task and not text_session_task.done():
-                        text_session_task.cancel()
-                        text_session_task = None
+                    active_task = (
+                        session_data.get("running_task")
+                        if session_data is not None
+                        else text_session_task
+                    )
+                    if active_task and not active_task.done():
+                        active_task.cancel()
+                    text_session_task = None
+                    if session_data is not None:
+                        session_data["running_task"] = None
 
                 elif msg_type == "voice_start":
                     if not voice_session_ref["active"]:
@@ -364,10 +456,23 @@ async def websocket_chat(ws: WebSocket, session_id: str = None):
                     voice_session_task = None
 
                 elif msg_type == "clear_chat":
+                    active_task = (
+                        session_data.get("running_task")
+                        if session_data is not None
+                        else text_session_task
+                    )
+                    if active_task and not active_task.done():
+                        active_task.cancel()
+                        try:
+                            await active_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                    text_session_task = None
                     orchestrator._history.clear()
                     chat_history_for_voice.clear()
                     if session_id and session_id in ACTIVE_SESSIONS:
                         del ACTIVE_SESSIONS[session_id]
+                    session_data = None
                     if voice_session_ref["active"]:
                         await _stop_voice(voice_session_task, voice_session_ref)
                         voice_session_task = None
@@ -382,5 +487,13 @@ async def websocket_chat(ws: WebSocket, session_id: str = None):
     except Exception as e:
         logger.error("WebSocket error: %s", e, exc_info=True)
     finally:
+        if ws_ref.get("ws") is ws:
+            ws_ref["ws"] = None
+        if not session_id and text_session_task and not text_session_task.done():
+            text_session_task.cancel()
+            try:
+                await text_session_task
+            except (asyncio.CancelledError, Exception):
+                pass
         await _stop_voice(voice_session_task, voice_session_ref)
 

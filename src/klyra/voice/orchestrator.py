@@ -24,12 +24,17 @@ from dotenv import load_dotenv
 
 logger = logging.getLogger(__name__)
 
-# Fix IPv6 websocket handshake timeout on some Linux/WSL systems
-_old_getaddrinfo = socket.getaddrinfo
-def _ipv4_only_getaddrinfo(*args, **kwargs):
-    responses = _old_getaddrinfo(*args, **kwargs)
-    return [r for r in responses if r[0] == socket.AF_INET] or responses
-socket.getaddrinfo = _ipv4_only_getaddrinfo
+# Optional IPv4 preference for WSL/Linux hosts where IPv6 handshakes stall
+if os.environ.get("KLYRA_FORCE_IPV4", "1") != "0" and getattr(
+    socket.getaddrinfo, "__name__", ""
+) != "_ipv4_only_getaddrinfo":
+    _old_getaddrinfo = socket.getaddrinfo
+
+    def _ipv4_only_getaddrinfo(*args, **kwargs):
+        responses = _old_getaddrinfo(*args, **kwargs)
+        return [r for r in responses if r[0] == socket.AF_INET] or responses
+
+    socket.getaddrinfo = _ipv4_only_getaddrinfo
 
 from klyra.llm_config import DEFAULT_VOICE_MODEL
 
@@ -109,12 +114,6 @@ class VoiceOrchestrator:
 
         original_stdout = sys.stdout
         original_stderr = sys.stderr
-        
-        # Open a log file for background tool executions
-        try:
-            bg_log = open("voice_tools.log", "w", encoding="utf-8")
-        except Exception:
-            bg_log = None
 
         try:
             old_stderr_fd = os.dup(2)
@@ -185,7 +184,7 @@ class VoiceOrchestrator:
 
                 # Patch IPv4 for asyncio to avoid IPv6 WSL timeouts
                 loop = asyncio.get_running_loop()
-                if not hasattr(loop, "_ipv4_patched"):
+                if os.environ.get("KLYRA_FORCE_IPV4", "1") != "0" and not hasattr(loop, "_ipv4_patched"):
                     orig_getaddrinfo = loop.getaddrinfo
                     async def _ipv4_getaddrinfo(*args, **kwargs):
                         import socket
@@ -194,11 +193,15 @@ class VoiceOrchestrator:
                     loop.getaddrinfo = _ipv4_getaddrinfo
                     loop._ipv4_patched = True
 
+                import time as _time
+                session_started = _time.monotonic()
                 try:
                     await self._session_loop(config)
                 except Exception as exc:
                     if self._shutdown_event.is_set():
                         break
+                    if _time.monotonic() - session_started >= 10.0:
+                        attempt = 0
                     attempt += 1
                     if attempt > _MAX_RECONNECT_ATTEMPTS:
                         logger.error(
@@ -231,7 +234,8 @@ class VoiceOrchestrator:
                     except Exception:
                         pass
                 else:
-                    # Clean session end - we should just reconnect and keep listening
+                    # Clean session end - reset attempt counter and reconnect
+                    attempt = 0
                     print("\n  ⟳  Session closed by server. Reconnecting...\n")
                     await asyncio.sleep(_RECONNECT_DELAY_SECONDS)
                     continue
@@ -242,11 +246,17 @@ class VoiceOrchestrator:
         finally:
             sys.stdout = original_stdout
             sys.stderr = original_stderr
+            if new_stderr is not None and new_stderr is not original_stderr:
+                try:
+                    new_stderr.close()
+                except Exception:
+                    pass
             if old_stderr_fd is not None:
                 try:
                     os.dup2(old_stderr_fd, 2)
                     os.close(old_stderr_fd)
-                    os.close(devnull_fd)
+                    if devnull_fd is not None:
+                        os.close(devnull_fd)
                 except Exception:
                     pass
             print("\n  👋  Klyra voice session ended.\n")

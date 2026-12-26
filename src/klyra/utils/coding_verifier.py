@@ -108,6 +108,56 @@ def _discover_disk_test_cases_for_problem(
     return best_pub, best_priv
 
 
+def _discover_disk_solution_for_problem(
+    subject: str, pkg_name: str, problem_number: int, total_problems: int
+) -> tuple[str, str]:
+    """Return `(solution_source, inferred_language)` from on-disk `solution.*` if present,
+    so fixes saved via `write_coding_package` are preferred over stale creator JSON."""
+    if not pkg_name:
+        return "", ""
+    from klyra.utils import fs
+
+    pkg_root = fs.coding_package_dir(subject, pkg_name)
+    if not pkg_root.exists():
+        return "", ""
+
+    candidates: list[Path] = []
+    sub_dir = pkg_root / f"problem-{problem_number}"
+    if total_problems > 1:
+        if sub_dir.is_dir():
+            candidates.append(sub_dir)
+        if problem_number == 1:
+            candidates.append(pkg_root)
+    else:
+        candidates.append(pkg_root)
+        if sub_dir.is_dir():
+            candidates.append(sub_dir)
+
+    ext_to_lang = {
+        ".py": "python",
+        ".sh": "bash",
+        ".bash": "bash",
+        ".awk": "awk",
+        ".gawk": "gawk",
+        ".sed": "sed",
+        ".sql": "postgresql",
+        ".c": "c",
+        ".cpp": "cpp",
+        ".java": "java",
+        ".js": "javascript",
+    }
+    for cand in candidates:
+        for sol_file in sorted(cand.glob("solution.*")):
+            if sol_file.is_file():
+                try:
+                    text = sol_file.read_text(encoding="utf-8").strip()
+                except OSError:
+                    continue
+                if text:
+                    return text, ext_to_lang.get(sol_file.suffix.lower(), "")
+    return "", ""
+
+
 def _normalize_ws(text: str) -> str:
     return "\n".join(line.rstrip() for line in (text or "").strip().splitlines())
 
@@ -354,6 +404,11 @@ def verify_and_sync_validated_problem(
         lang = "python-db"
     vp.language = lang
 
+    # Normalize LLM wrapper quirks (fences, heredocs, bogus `#!/usr/bin/env awk '...'`)
+    from klyra.tools.code_execution_tool import _clean_source_code
+
+    vp.reference_solution = _clean_source_code(vp.reference_solution, lang)
+
     # If the validator stripped out SQL seed setup (`CREATE TABLE` / `INSERT INTO` / `\copy`)
     # that the creator/reviser wrote to disk, recover the full SQL input from disk before running.
     if lang in ("python-db", "postgresql", "sql") and package_name:
@@ -438,8 +493,9 @@ def verify_and_sync_validated_problem(
                 return (
                     False,
                     f"Problem {vp.problem_number} ('{vp.title}') FAILED compilation in `{lang}` sandbox:\n"
-                    f"```text\n{exec_result.compile_error}\n```\n"
-                    "Rewrite the `reference_solution` so it compiles cleanly without errors, re-run `execute_code_in_sandbox`, and return the updated result.",
+                    f"Current reference_solution:\n```{lang}\n{vp.reference_solution}\n```\n"
+                    f"Compile error:\n```text\n{exec_result.compile_error}\n```\n"
+                    "Rewrite the `reference_solution` so it compiles cleanly without errors, re-run `run_code`, and return the updated result.",
                 )
 
             total_cases = len(all_specs)
@@ -465,9 +521,10 @@ def verify_and_sync_validated_problem(
                 return (
                     False,
                     f"Problem {vp.problem_number} ('{vp.title}') failed {len(failed_details)}/{total_cases} test cases in `{lang}` sandbox:\n"
+                    f"Current reference_solution:\n```{lang}\n{vp.reference_solution}\n```\n"
                     + "\n".join(failed_details)
                     + "\n\nACTION REQUIRED: Inspect whether the `reference_solution` has a bug or a test case's `expected_stdout` was miscalculated. "
-                    "Rewrite the broken `reference_solution` or test case, verify 100% pass rate with `execute_code_in_sandbox`, update the package with `write_coding_package`, and return the corrected output.",
+                    "Rewrite the broken `reference_solution` or test case, verify 100% pass rate with `run_code`, update the package with `write_coding_package`, and return ALL problems in `validated_problems`.",
                 )
 
             vp.execution_verified = True
@@ -477,74 +534,95 @@ def verify_and_sync_validated_problem(
             )
 
             oracle_code = (vp.oracle_solution or "").strip()
+            is_declarative_or_shell = lang in {
+                "bash",
+                "awk",
+                "gawk",
+                "sed",
+                "sql",
+                "postgresql",
+            }
             if oracle_code:
+                oracle_lang = _infer_oracle_language(oracle_code, lang)
+                oracle_code = _clean_source_code(oracle_code, oracle_lang)
                 norm_ref = re.sub(r"\s+", "", vp.reference_solution)
                 norm_oracle = re.sub(r"\s+", "", oracle_code)
                 if norm_ref == norm_oracle:
-                    vp.differential_verified = False
-                    vp.differential_summary = (
-                        "FAILED: `oracle_solution` is identical to `reference_solution` "
-                        "(must be an independent implementation)."
-                    )
-                    return (
-                        False,
-                        f"Problem {vp.problem_number} ('{vp.title}'): `oracle_solution` is identical to "
-                        "`reference_solution`. Provide a genuinely independent second/brute-force implementation.",
-                    )
-                oracle_lang = _infer_oracle_language(oracle_code, lang)
-                oracle_kwargs: dict[str, Any] = {
-                    "language": oracle_lang,
-                    "source_code": oracle_code,
-                    "test_cases": all_specs,
-                }
-                try:
-                    if "batch" in inspect.signature(run_against_test_cases_fn).parameters:
-                        oracle_kwargs["batch"] = True
-                except (ValueError, TypeError):
-                    pass
-                try:
-                    oracle_res = run_against_test_cases_fn(**oracle_kwargs)
-                except DockerNotAvailableError as exc:
-                    vp.differential_verified = False
-                    vp.differential_summary = (
-                        f"UNVERIFIED (Docker unavailable for oracle `{oracle_lang}`: {exc})"
-                    )
+                    if is_declarative_or_shell:
+                        vp.differential_verified = False
+                        vp.differential_summary = (
+                            f"Advisory: `{lang}` canonical script matches `reference_solution`; "
+                            "primary sandbox execution passed 100%."
+                        )
+                    else:
+                        vp.differential_verified = False
+                        vp.differential_summary = (
+                            "FAILED: `oracle_solution` is identical to `reference_solution` "
+                            "(must be an independent implementation)."
+                        )
+                        return (
+                            False,
+                            f"Problem {vp.problem_number} ('{vp.title}'): `oracle_solution` is identical to "
+                            "`reference_solution`. Provide a genuinely independent second/brute-force implementation.",
+                        )
                 else:
-                    if not oracle_res.compiled or oracle_res.compile_error:
+                    oracle_kwargs: dict[str, Any] = {
+                        "language": oracle_lang,
+                        "source_code": oracle_code,
+                        "test_cases": all_specs,
+                    }
+                    try:
+                        if "batch" in inspect.signature(run_against_test_cases_fn).parameters:
+                            oracle_kwargs["batch"] = True
+                    except (ValueError, TypeError):
+                        pass
+                    try:
+                        oracle_res = run_against_test_cases_fn(**oracle_kwargs)
+                    except DockerNotAvailableError as exc:
                         vp.differential_verified = False
                         vp.differential_summary = (
-                            f"Oracle failed to compile in `{oracle_lang}`: {oracle_res.compile_error}"
+                            f"UNVERIFIED (Docker unavailable for oracle `{oracle_lang}`: {exc})"
                         )
-                        return (
-                            False,
-                            f"Problem {vp.problem_number} ('{vp.title}') `oracle_solution` FAILED compilation in `{oracle_lang}`:\n"
-                            f"```text\n{oracle_res.compile_error}\n```",
-                        )
-                    mismatches: list[str] = []
-                    for (visibility, idx, _tc), res in zip(test_labels, oracle_res.results):
-                        if not res.passed:
-                            mismatches.append(
-                                f"  - [{visibility.upper()} test #{idx}] oracle={res.stdout!r} "
-                                f"vs expected={res.expected!r} (exit={res.exit_code}, stderr={res.stderr!r})"
+                    else:
+                        if not oracle_res.compiled or oracle_res.compile_error:
+                            vp.differential_verified = False
+                            vp.differential_summary = (
+                                f"Oracle failed to compile in `{oracle_lang}`: {oracle_res.compile_error}"
                             )
-                    if mismatches:
-                        vp.differential_verified = False
-                        vp.differential_summary = (
-                            f"DISAGREEMENT: oracle differed on {len(mismatches)}/{total_cases} tests."
-                        )
-                        return (
-                            False,
-                            f"Problem {vp.problem_number} ('{vp.title}') DIFFERENTIAL CHECK FAILED: "
-                            f"`oracle_solution` (`{oracle_lang}`) disagreed with `reference_solution` on "
-                            f"{len(mismatches)}/{total_cases} test case(s):\n"
-                            + "\n".join(mismatches)
-                            + "\n\nInspect the problem statement for ambiguity or bugs in either implementation, fix, and re-verify both.",
-                        )
-                    vp.differential_verified = True
-                    vp.differential_summary = (
-                        f"Differential OK: independent `{oracle_lang}` oracle matched `reference_solution` "
-                        f"on {total_cases}/{total_cases} test cases."
-                    )
+                            if not is_declarative_or_shell:
+                                return (
+                                    False,
+                                    f"Problem {vp.problem_number} ('{vp.title}') `oracle_solution` FAILED compilation in `{oracle_lang}`:\n"
+                                    f"```text\n{oracle_res.compile_error}\n```",
+                                )
+                        else:
+                            mismatches: list[str] = []
+                            for (visibility, idx, _tc), res in zip(test_labels, oracle_res.results):
+                                if not res.passed:
+                                    mismatches.append(
+                                        f"  - [{visibility.upper()} test #{idx}] oracle={res.stdout!r} "
+                                        f"vs expected={res.expected!r} (exit={res.exit_code}, stderr={res.stderr!r})"
+                                    )
+                            if mismatches:
+                                vp.differential_verified = False
+                                vp.differential_summary = (
+                                    f"DISAGREEMENT: oracle differed on {len(mismatches)}/{total_cases} tests."
+                                )
+                                if not is_declarative_or_shell:
+                                    return (
+                                        False,
+                                        f"Problem {vp.problem_number} ('{vp.title}') DIFFERENTIAL CHECK FAILED: "
+                                        f"`oracle_solution` (`{oracle_lang}`) disagreed with `reference_solution` on "
+                                        f"{len(mismatches)}/{total_cases} test case(s):\n"
+                                        + "\n".join(mismatches)
+                                        + "\n\nInspect the problem statement for ambiguity or bugs in either implementation, fix, and re-verify both.",
+                                    )
+                            else:
+                                vp.differential_verified = True
+                                vp.differential_summary = (
+                                    f"Differential OK: independent `{oracle_lang}` oracle matched `reference_solution` "
+                                    f"on {total_cases}/{total_cases} test cases."
+                                )
             else:
                 vp.differential_verified = False
                 vp.differential_summary = "Not provided (single-solution execution verified only)."

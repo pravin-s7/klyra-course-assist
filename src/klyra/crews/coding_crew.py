@@ -92,7 +92,7 @@ class CodingProblemCrew:
     def coding_problem_creator(self) -> Agent:
         return Agent(
             config=self.agents_config["coding_problem_creator"],  # type: ignore[index]
-            tools=_coding_creator_tools(include_runner=False),
+            tools=_coding_creator_tools(include_runner=True),
             llm=coding_llm(),
             verbose=True,
         )
@@ -147,6 +147,7 @@ class CodingProblemCrew:
             async_execution=True,
             output_pydantic=TestCaseValidationOutput,
             guardrail=coding_test_cases_guardrail,
+            guardrail_max_retries=5,
             output_file="docs/{subject}/generated/coding/{name}-testcases.md",
         )
 
@@ -154,7 +155,11 @@ class CodingProblemCrew:
     def finalize_coding_review_task(self) -> Task:
         return KlyraTask(
             config=self.tasks_config["finalize_coding_review_task"],  # type: ignore[index]
-            context=[self.coding_discrepancy_review_task(), self.validate_test_cases_task()],
+            context=[
+                self.create_coding_problems_task(),
+                self.coding_discrepancy_review_task(),
+                self.validate_test_cases_task(),
+            ],
             output_pydantic=CodingFinalSummaryOutput,
             guardrail=coding_final_summary_guardrail,
             output_file="docs/{subject}/generated/coding/{name}-final-summary.md",
@@ -168,6 +173,7 @@ class CodingProblemCrew:
             tasks=self.tasks,
             process=Process.sequential,
             verbose=True,
+            memory=False,
             embedder=default_embedder(),
         )
 
@@ -227,6 +233,7 @@ class CodingRevisionCrew:
             async_execution=True,
             output_pydantic=TestCaseValidationOutput,
             guardrail=coding_test_cases_guardrail,
+            guardrail_max_retries=5,
             output_file="docs/{subject}/generated/coding/{name}-testcases-revised.md",
         )
 
@@ -245,7 +252,11 @@ class CodingRevisionCrew:
     def finalize_revised_coding_review_task(self) -> Task:
         return KlyraTask(
             config=self.tasks_config["finalize_revised_coding_review_task"],  # type: ignore[index]
-            context=[self.coding_discrepancy_review_revised_task(), self.validate_revised_test_cases_task()],
+            context=[
+                self.revise_coding_problems_task(),
+                self.coding_discrepancy_review_revised_task(),
+                self.validate_revised_test_cases_task(),
+            ],
             output_pydantic=CodingFinalSummaryOutput,
             guardrail=coding_final_summary_guardrail,
             output_file="docs/{subject}/generated/coding/{name}-final-summary-revised.md",

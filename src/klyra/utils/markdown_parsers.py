@@ -32,6 +32,7 @@ from klyra.utils.format_renderer import strip_option_prefix
 
 T = TypeVar("T", bound=BaseModel)
 
+_JSON_FENCE_GREEDY_RE = re.compile(r"```(?:json)?\s*(\{[\s\S]*\})\s*```")
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 _IMAGE_LINK_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
 _Q_HEADER_RE = re.compile(
@@ -61,15 +62,16 @@ def _try_parse_json_dict(raw_text: str) -> dict[str, Any] | None:
     except Exception:
         pass
 
-    # 2. Fenced ```json ... ``` block
-    fence_match = _JSON_FENCE_RE.search(text)
-    if fence_match:
-        try:
-            parsed = json.loads(fence_match.group(1))
-            if isinstance(parsed, dict):
-                return parsed
-        except Exception:
-            pass
+    # 2. Fenced ```json ... ``` block (try greedy first to preserve nested code fences in JSON strings)
+    for rx in (_JSON_FENCE_GREEDY_RE, _JSON_FENCE_RE):
+        fence_match = rx.search(text)
+        if fence_match:
+            try:
+                parsed = json.loads(fence_match.group(1))
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
 
     # 3. Outermost { ... } substring
     first_brace = text.find("{")
@@ -200,12 +202,18 @@ def _parse_answer_key_from_markdown(
             re.IGNORECASE,
         )
         correct_ans = ans_m.group(1).strip() if ans_m else ""
+        amb_flag = (
+            None
+            if correct_ans
+            else "Missing explicit Correct Answer line in solver output."
+        )
         solutions.append(
             WorkedSolution(
                 question_number=q_num,
                 question_type=q_type,  # type: ignore[arg-type]
                 correct_answer=correct_ans,
                 derivation=block.strip(),
+                ambiguity_flag=amb_flag,
             )
         )
     if not solutions:

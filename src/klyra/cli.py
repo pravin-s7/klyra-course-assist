@@ -324,6 +324,8 @@ def _cmd_web(args: argparse.Namespace) -> int:
         port=port,
         log_level="warning",
         loop="asyncio",
+        ws_ping_interval=30.0,
+        ws_ping_timeout=120.0,
     )
     return 0
 
@@ -584,6 +586,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
+    except (ValueError, FileNotFoundError) as exc:
+        raise SystemExit(str(exc)) from exc
     finally:
         try:
             from klyra.tools import vector_store

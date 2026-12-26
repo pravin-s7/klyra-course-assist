@@ -7,6 +7,7 @@ from Qdrant indexed syllabus/parsed collections and the subject's `docs/` folder
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from pathlib import Path
@@ -332,7 +333,8 @@ async def verify_request_against_indexed_syllabus(
     if not has_attachments and (not text or is_meta_or_greeting(text)):
         return True, ""
 
-    syllabus_map = fetch_indexed_syllabus_context(
+    syllabus_map = await asyncio.to_thread(
+        fetch_indexed_syllabus_context,
         allowed_norm,
         query_text=text,
         docs_dir=docs_dir,
@@ -389,7 +391,7 @@ async def verify_request_against_indexed_syllabus(
                     contents=[types.Content(role="user", parts=verify_parts)],
                     config=types.GenerateContentConfig(
                         temperature=0.0,
-                        max_output_tokens=16,
+                        max_output_tokens=64,
                     ),
                 )
                 break

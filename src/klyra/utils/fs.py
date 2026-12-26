@@ -135,33 +135,25 @@ def is_supported_file(path: Path) -> bool:
 
 
 import contextlib
+import contextvars
 from typing import Iterator
+
+_ACTIVE_CREWAI_STORAGE_DIR: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_klyra_crewai_storage_dir", default=None
+)
 
 
 @contextlib.contextmanager
 def crewai_storage_context(storage_dir: str) -> Iterator[str]:
-    """Thread/context-safe helper to scope `CREWAI_STORAGE_DIR` and CrewAI's
-    `db_storage_path` without failing if `crewai_core` is absent."""
+    """Context-safe helper that prepares `storage_dir` on disk and scopes it via `ContextVar`
+    without mutating global `os.environ` or `unittest.mock.patch` across concurrent threads."""
     abs_dir = os.path.abspath(storage_dir)
-    prev = os.environ.get("CREWAI_STORAGE_DIR")
-    os.environ["CREWAI_STORAGE_DIR"] = abs_dir
+    Path(abs_dir).mkdir(parents=True, exist_ok=True)
+    token = _ACTIVE_CREWAI_STORAGE_DIR.set(abs_dir)
     try:
-        from unittest.mock import patch
-
-        stack = contextlib.ExitStack()
-        for target in ("crewai_core.paths.db_storage_path", "crewai.utilities.paths.db_storage_path"):
-            try:
-                stack.enter_context(patch(target, return_value=abs_dir))
-                break
-            except Exception:
-                pass
-        with stack:
-            yield abs_dir
+        yield abs_dir
     finally:
-        if prev is None:
-            os.environ.pop("CREWAI_STORAGE_DIR", None)
-        else:
-            os.environ["CREWAI_STORAGE_DIR"] = prev
+        _ACTIVE_CREWAI_STORAGE_DIR.reset(token)
 
 
 @dataclass(frozen=True)
@@ -186,76 +178,102 @@ def missing_weeks(subject: str, root: Path = DOCS_ROOT) -> list[int]:
     return gaps
 
 
+_WEEK_DIR_RE = re.compile(r"^week_(\d+)$")
+
+
 def discover_subject_files(
-    subject: str, 
-    week: int | None = None, 
+    subject: str,
+    week: int | None = None,
     categories: list[str] | None = None,
-    file_path: str | None = None
+    file_path: str | None = None,
+    root: Path | None = None,
 ) -> list[SourceFile]:
     """Find all ingestible documents for a subject, optionally filtered by week and categories."""
-    base = subject_dir(subject)
+    base = subject_dir(subject, root=root)
     if not file_path and not base.exists():
         raise FileNotFoundError(f"Subject directory does not exist: {base}")
-    sources = []
+    sources: list[SourceFile] = []
 
     if file_path:
-        # User requested a specific file
         path = Path(file_path)
         if path.is_file():
-            # Try to infer week and category from the path
+            resolved_path = path.resolve()
+            docs_parent = base.parent.resolve()
+            base_resolved = base.resolve()
+            # Reject cross-subject paths under docs/ (e.g. passing docs/other_subj/file.pdf)
+            if resolved_path.is_relative_to(docs_parent) and not resolved_path.is_relative_to(
+                base_resolved
+            ):
+                raise ValueError(
+                    f"File {file_path!r} is outside subject directory {base}"
+                )
             inferred_category = "week"
             inferred_week = None
             parts = path.parts
-            
+
             if "pyq" in parts:
                 inferred_category = "pyq"
             elif "transcripts" in parts:
                 inferred_category = "transcript"
             elif "additional" in parts:
                 inferred_category = "additional"
-                
-            for part in parts:
-                if part.startswith("week_"):
-                    try:
-                        inferred_week = int(part.split("_")[1])
-                    except ValueError:
-                        pass
 
-            sources.append(SourceFile(
-                path=path,
-                subject=subject,
-                week=inferred_week,
-                category=inferred_category
-            ))
+            for part in parts:
+                m_w = _WEEK_DIR_RE.fullmatch(part)
+                if m_w:
+                    inferred_week = int(m_w.group(1))
+
+            sources.append(
+                SourceFile(
+                    path=path,
+                    subject=subject,
+                    week=inferred_week,
+                    category=inferred_category,
+                )
+            )
         return sources
 
-    if not categories:
-        categories = ["week", "pyq", "transcript", "additional"]
+    explicit_categories = bool(categories)
+    if categories:
+        norm_cats = {
+            "transcript" if c.strip().lower() == "transcripts" else c.strip().lower()
+            for c in categories
+            if c and c.strip()
+        }
+    else:
+        norm_cats = {"week", "pyq", "transcript", "additional"}
 
-    if "week" in categories:
-        for week_dir in base.glob("week_*"):
-            w = int(week_dir.name.split("_")[1])
+    if "week" in norm_cats or any(c.startswith("week_") for c in norm_cats):
+        for cand_dir in base.glob("week_*"):
+            if not cand_dir.is_dir():
+                continue
+            m_w = _WEEK_DIR_RE.fullmatch(cand_dir.name)
+            if not m_w:
+                continue
+            w = int(m_w.group(1))
             if week is not None and w != week:
                 continue
-            for path in week_dir.rglob("*"):
+            if "week" not in norm_cats and f"week_{w}" not in norm_cats:
+                continue
+            for path in cand_dir.rglob("*"):
                 if is_supported_file(path):
                     sources.append(SourceFile(path=path, subject=subject, week=w, category="week"))
 
-    if "pyq" in categories and (week is None):
+    if "pyq" in norm_cats and (week is None or explicit_categories):
         d = base / "pyq"
         if d.exists():
             for path in d.rglob("*"):
                 if is_supported_file(path):
                     sources.append(SourceFile(path=path, subject=subject, week=None, category="pyq"))
 
-    if "transcript" in categories and (week is None):
+    if "transcript" in norm_cats and (week is None or explicit_categories):
         d = base / "transcripts"
         if d.exists():
             for path in d.rglob("*"):
                 if is_supported_file(path):
                     sources.append(SourceFile(path=path, subject=subject, week=None, category="transcript"))
 
-    if "additional" in categories and (week is None):
+    if "additional" in norm_cats and (week is None or explicit_categories):
         d = base / "additional"
         if d.exists():
             for path in d.rglob("*"):

@@ -14,19 +14,40 @@ from pathlib import Path
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+import threading
 import time
 
 _engine = None
 _SessionLocal = None
 _engine_key: str | None = None
+_engine_lock = threading.Lock()
+
+
+def normalize_db_url(db_url: str) -> str:
+    """Normalize PostgreSQL URLs for SQLAlchemy 2.0/2.1 compatibility.
+
+    SQLAlchemy 2.1 changed the default ``postgresql://`` driver from ``psycopg2``
+    to ``psycopg`` (v3). When only ``psycopg2`` is installed, select
+    ``postgresql+psycopg2://`` explicitly.
+    """
+    if db_url.startswith("postgres://"):
+        db_url = db_url.replace("postgres://", "postgresql://", 1)
+    if db_url.startswith(("postgresql://", "postgresql+psycopg://")):
+        import importlib.util
+
+        if (
+            importlib.util.find_spec("psycopg") is None
+            and importlib.util.find_spec("psycopg2") is not None
+        ):
+            scheme, rest = db_url.split("://", 1)
+            db_url = f"postgresql+psycopg2://{rest}"
+    return db_url
 
 
 def _current_db_key() -> str:
     db_url = os.environ.get("DATABASE_URL")
     if db_url:
-        if db_url.startswith("postgres://"):
-            db_url = db_url.replace("postgres://", "postgresql://", 1)
-        return f"url:{db_url}"
+        return f"url:{normalize_db_url(db_url)}"
     db_path = Path(os.environ.get("KLYRA_DB", ".db/klyra.db")).resolve()
     return f"sqlite:{db_path}"
 
@@ -34,28 +55,31 @@ def _current_db_key() -> str:
 def _get_engine():
     global _engine, _SessionLocal, _engine_key
     key = _current_db_key()
-    if _engine is None or _engine_key != key:
-        if _engine is not None:
-            try:
-                _engine.dispose()
-            except Exception:
-                pass
-        db_url = os.environ.get("DATABASE_URL")
-        if db_url:
-            if db_url.startswith("postgres://"):
-                db_url = db_url.replace("postgres://", "postgresql://", 1)
-            _engine = create_engine(db_url, pool_size=10, max_overflow=20, pool_pre_ping=True)
-        else:
-            db_path = Path(os.environ.get("KLYRA_DB", ".db/klyra.db"))
-            db_path.parent.mkdir(parents=True, exist_ok=True)
-            _engine = create_engine(
-                f"sqlite:///{db_path}", connect_args={"check_same_thread": False}
-            )
-        # expire_on_commit=False so repo helpers can return ORM objects
-        # (e.g. UserRecord.id) after the session context closes.
-        _SessionLocal = sessionmaker(bind=_engine, expire_on_commit=False)
-        _engine_key = key
-    return _SessionLocal
+    if _engine is not None and _engine_key == key:
+        return _SessionLocal
+    with _engine_lock:
+        key = _current_db_key()
+        if _engine is None or _engine_key != key:
+            if _engine is not None:
+                try:
+                    _engine.dispose()
+                except Exception:
+                    pass
+            db_url = os.environ.get("DATABASE_URL")
+            if db_url:
+                db_url = normalize_db_url(db_url)
+                _engine = create_engine(db_url, pool_size=10, max_overflow=20, pool_pre_ping=True)
+            else:
+                db_path = Path(os.environ.get("KLYRA_DB", ".db/klyra.db"))
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+                _engine = create_engine(
+                    f"sqlite:///{db_path}", connect_args={"check_same_thread": False}
+                )
+            # expire_on_commit=False so repo helpers can return ORM objects
+            # (e.g. UserRecord.id) after the session context closes.
+            _SessionLocal = sessionmaker(bind=_engine, expire_on_commit=False)
+            _engine_key = key
+        return _SessionLocal
 
 
 def init_db() -> None:

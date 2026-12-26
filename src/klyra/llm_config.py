@@ -55,9 +55,7 @@ DEFAULT_CHAT_MODEL = DEFAULT_MODEL
 DEFAULT_VOICE_MODEL = "gemini-3.1-flash-live-preview"
 DEFAULT_EMBEDDING_MODEL = "gemini-embedding-2-preview"
 DEFAULT_VISION_FALLBACK_MODELS: tuple[str, ...] = (
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-2.0-flash",
+    "gemini-3.5-flash-lite",
 )
 
 DEFAULT_ROLE_TEMPERATURES: dict[str, float] = {
@@ -69,7 +67,7 @@ DEFAULT_ROLE_TEMPERATURES: dict[str, float] = {
     "coding_creator": 0.25,
     "coding_reviewer": 0.1,
     "coding_verifier": 0.0,
-    "teaching_creator": 0.45,
+    "teaching_creator": 0.4,
     "formatter": 0.0,
 }
 

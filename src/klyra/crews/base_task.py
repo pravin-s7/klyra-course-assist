@@ -11,10 +11,9 @@ from pydantic import BaseModel, PrivateAttr
 from klyra.services.skill_service import build_skill_prompt_inputs, load_subject_skill
 from klyra.utils.format_renderer import render_task_output_markdown, save_dual_output
 
-_ACTIVE_CREW_INPUTS: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar(
-    "_ACTIVE_CREW_INPUTS", default={}
+_ACTIVE_CREW_INPUTS: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "_ACTIVE_CREW_INPUTS", default=None
 )
-_LAST_CREW_INPUTS: dict[str, Any] = {}
 
 
 def get_active_crew_inputs() -> dict[str, Any]:
@@ -22,15 +21,13 @@ def get_active_crew_inputs() -> dict[str, Any]:
     ctx = _ACTIVE_CREW_INPUTS.get()
     if ctx:
         return dict(ctx)
-    return dict(_LAST_CREW_INPUTS)
+    return {}
 
 
 def set_active_crew_inputs(inputs: dict[str, Any]) -> None:
     """Set the active crew inputs dictionary for the current execution context."""
-    global _LAST_CREW_INPUTS
     copied = dict(inputs or {})
     _ACTIVE_CREW_INPUTS.set(copied)
-    _LAST_CREW_INPUTS = copied
 
 
 def _infer_subject_from_path(output_file: str | None) -> str:
@@ -51,6 +48,8 @@ class KlyraTask(Task):
 
     guardrail_max_retries: int = 3
     _crew_inputs: dict[str, Any] = PrivateAttr(default_factory=dict)
+    _orig_guardrail: Any = PrivateAttr(default=None)
+    _guardrail_wrapped: bool = PrivateAttr(default=False)
 
     def interpolate_inputs_and_add_conversation_history(
         self, inputs: dict[str, Any]
@@ -96,6 +95,44 @@ class KlyraTask(Task):
 
         self._crew_inputs = merged
         set_active_crew_inputs(self._crew_inputs)
+
+        # Ensure async_execution=True worker threads inherit this task's crew inputs & log streamer
+        if self.guardrail is not None and not self._guardrail_wrapped:
+            orig_guardrail = self.guardrail
+            self._orig_guardrail = orig_guardrail
+            task_ref = self
+            try:
+                from klyra.voice.tool_executor import _ACTIVE_LOG_STREAMER
+
+                captured_streamer = _ACTIVE_LOG_STREAMER.get()
+            except Exception:
+                captured_streamer = None
+
+            def _bound_guardrail(result: Any) -> tuple[bool, Any]:
+                token = _ACTIVE_CREW_INPUTS.set(dict(task_ref._crew_inputs))
+                stream_token = None
+                if captured_streamer is not None:
+                    try:
+                        from klyra.voice.tool_executor import _ACTIVE_LOG_STREAMER
+
+                        stream_token = _ACTIVE_LOG_STREAMER.set(captured_streamer)
+                    except Exception:
+                        stream_token = None
+                try:
+                    return orig_guardrail(result)
+                finally:
+                    if stream_token is not None:
+                        try:
+                            from klyra.voice.tool_executor import _ACTIVE_LOG_STREAMER
+
+                            _ACTIVE_LOG_STREAMER.reset(stream_token)
+                        except Exception:
+                            pass
+                    _ACTIVE_CREW_INPUTS.reset(token)
+
+            self.guardrail = _bound_guardrail
+            self._guardrail_wrapped = True
+
         super().interpolate_inputs_and_add_conversation_history(merged)
 
     def _resolve_subject(self, model: BaseModel | None = None) -> str:

@@ -19,13 +19,23 @@ run_bank() {
   local kind=$1
   local dir="$ROOT/$kind"
   [[ -d "$dir" ]] || return 0
-  for tc in "$dir"/test_case_*; do
+  local tc_list=()
+  while IFS= read -r d; do
+    [[ -n "$d" ]] && tc_list+=("$d")
+  done < <(find "$dir" -mindepth 1 -maxdepth 1 -type d -name 'test_case_*' | sort -V)
+  for tc in "${tc_list[@]}"; do
     [[ -d "$tc" ]] || continue
     total=$((total + 1))
     if [[ "$kind" == "public" ]]; then pub_total=$((pub_total + 1)); else priv_total=$((priv_total + 1)); fi
-    got=$( (cat "$tc/input.txt"; echo ""; cat "$SOLUTION") | psql -U postgres -X -q -A -t 2>/dev/null || true )
+    local rc=0
+    if [[ ! -f "$SOLUTION" ]]; then
+      rc=127
+      got=""
+    else
+      got=$( (cat "$tc/input.txt"; echo ""; cat "$SOLUTION") | psql -U "${PGUSER:-postgres}" -X -q -v ON_ERROR_STOP=1 2>/dev/null ) || rc=$?
+    fi
     exp=$(cat "$tc/output.txt")
-    if [[ "$(printf '%s' "$got" | sed 's/[[:space:]]*$//')" == "$(printf '%s' "$exp" | sed 's/[[:space:]]*$//')" ]]; then
+    if [[ $rc -eq 0 && "$(printf '%s' "$got" | sed 's/[[:space:]]*$//')" == "$(printf '%s' "$exp" | sed 's/[[:space:]]*$//')" ]]; then
       echo "PASS $(basename "$tc") ($kind)"
       passed=$((passed + 1))
       if [[ "$kind" == "public" ]]; then pub_passed=$((pub_passed + 1)); else priv_passed=$((priv_passed + 1)); fi

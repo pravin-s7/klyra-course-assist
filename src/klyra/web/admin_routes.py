@@ -103,12 +103,93 @@ def _docs_dir() -> Path:
 
 
 def _mask(value: str | None) -> str:
-    """Mask secrets for the read-only config panel."""
+    """Mask secrets for the config panel without leaking plaintext values."""
     if not value:
-        return "—"
+        return ""
     if len(value) <= 8:
         return "*" * len(value)
     return value[:3] + "…" + value[-3:]
+
+
+def _mask_url_password(raw_url: str | None) -> str:
+    """Mask embedded credentials in database/broker URLs (e.g. postgresql://u:***@host/db)."""
+    if not raw_url:
+        return ""
+    from urllib.parse import urlsplit, urlunsplit
+
+    try:
+        parts = urlsplit(raw_url)
+        if parts.password:
+            user_part = f"{parts.username}:{'*' * 8}@" if parts.username else f":{'*' * 8}@"
+            host_part = parts.hostname or ""
+            if parts.port:
+                host_part = f"{host_part}:{parts.port}"
+            return urlunsplit((parts.scheme, f"{user_part}{host_part}", parts.path, parts.query, parts.fragment))
+    except Exception:
+        pass
+    return raw_url
+
+
+def _is_masked_placeholder(submitted: str, current_raw: str, *, is_url: bool = False) -> bool:
+    """Return True if `submitted` is an unchanged masked placeholder from `GET /api/admin/config`."""
+    if not submitted:
+        return False
+    expected_mask = _mask_url_password(current_raw) if is_url else _mask(current_raw)
+    if expected_mask and submitted == expected_mask:
+        return True
+    if not is_url and ("…" in submitted or (set(submitted) == {"*"} and len(submitted) >= 4)):
+        return True
+    if is_url and f":{'*' * 8}@" in submitted:
+        return True
+    return False
+
+
+ALLOWED_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "KLYRA_MODEL",
+        "KLYRA_LLM_MODEL",
+        "KLYRA_CREATOR_MODEL",
+        "KLYRA_REVIEWER_MODEL",
+        "KLYRA_VERIFIER_MODEL",
+        "KLYRA_CODING_LLM_MODEL",
+        "KLYRA_CODING_REVIEWER_MODEL",
+        "KLYRA_CODING_VERIFIER_MODEL",
+        "KLYRA_TEACHING_MODEL",
+        "KLYRA_FORMATTER_MODEL",
+        "KLYRA_PARSER_MODEL",
+        "KLYRA_VISION_MODEL",
+        "KLYRA_CHAT_MODEL",
+        "KLYRA_VOICE_MODEL",
+        "KLYRA_VOICE_NAME",
+        "EMBEDDING_PROVIDER",
+        "GOOGLE_EMBEDDING_MODEL",
+        "KLYRA_SESSION_SECRET",
+        "KLYRA_API_KEY",
+        "GOOGLE_CLIENT_ID",
+        "GOOGLE_CLIENT_SECRET",
+        "KLYRA_OAUTH_AUTO_PROVISION",
+        "KLYRA_OAUTH_REDIRECT_URI",
+        "DATABASE_URL",
+        "KLYRA_DB",
+        "KLYRA_JOBS_DB",
+        "QDRANT_URL",
+        "CELERY_BROKER_URL",
+        "REDIS_PASSWORD",
+    }
+)
+_SECRET_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "KLYRA_SESSION_SECRET",
+        "KLYRA_API_KEY",
+        "GOOGLE_CLIENT_SECRET",
+        "REDIS_PASSWORD",
+    }
+)
+_URL_CONFIG_KEYS: frozenset[str] = frozenset({"DATABASE_URL", "CELERY_BROKER_URL"})
 
 
 def _json_loads(raw, fallback):
@@ -324,18 +405,24 @@ def delete_subject(name: str, user: UserRecord = Depends(get_current_user)):
     require_admin(user)
     docs_dir = _docs_dir().resolve()
     subj_dir = (docs_dir / name).resolve()
-    if not str(subj_dir).startswith(str(docs_dir)) or subj_dir == docs_dir:
+    if not subj_dir.is_relative_to(docs_dir) or subj_dir == docs_dir:
         raise HTTPException(status_code=400, detail="Invalid subject path")
     if not subj_dir.exists() or not subj_dir.is_dir():
         raise HTTPException(status_code=404, detail="Subject not found")
 
     shutil.rmtree(subj_dir)
 
-    # Clean up vector index for this subject if present
+    # Clean up vector index collections for this subject if present
     try:
-        from klyra.storage import vector_store
+        from klyra.tools import vector_store
 
-        vector_store.delete_subject(name)
+        for col_fn in (
+            vector_store.parsed_collection_name,
+            vector_store.syllabus_collection_name,
+            vector_store.pyq_collection_name,
+            vector_store.images_collection_name,
+        ):
+            vector_store.reset_collection(col_fn(name))
     except Exception:
         pass
 
@@ -379,14 +466,25 @@ def admin_subjects(user: UserRecord = Depends(get_current_user)):
             "qp_style": "standard_exam",
         }
         try:
-            from klyra.services.skill_service import get_subject_skill
+            from klyra.services.skill_service import load_subject_skill
 
-            cfg = get_subject_skill(p.name)
+            cfg = load_subject_skill(p.name, root=_docs_dir())
+            parsed_counts: dict[str, int] = {}
+            if isinstance(cfg.default_type_counts, dict):
+                parsed_counts = dict(cfg.default_type_counts)
+            elif isinstance(cfg.default_type_counts, str):
+                for item in cfg.default_type_counts.split(","):
+                    if ":" in item:
+                        k_part, v_part = item.split(":", 1)
+                        try:
+                            parsed_counts[k_part.strip()] = int(v_part.strip())
+                        except ValueError:
+                            pass
             skill_summary = {
                 "display_name": cfg.display_name,
                 "domain": cfg.domain,
                 "allowed_question_types": list(cfg.allowed_question_types),
-                "default_type_counts": dict(cfg.default_type_counts),
+                "default_type_counts": parsed_counts,
                 "coding_languages": list(cfg.coding_languages),
                 "diagram_style": cfg.diagram_style,
                 "qp_style": cfg.output_formats.qp_style,
@@ -426,7 +524,7 @@ def admin_subject_files(name: str, user: UserRecord = Depends(get_current_user))
     require_admin(user)
     docs_root = _docs_dir().resolve()
     subj_dir = (docs_root / name).resolve()
-    if not str(subj_dir).startswith(str(docs_root)) or not subj_dir.is_dir():
+    if not subj_dir.is_relative_to(docs_root) or subj_dir == docs_root or not subj_dir.is_dir():
         raise HTTPException(status_code=404, detail="Subject not found")
 
     folders: dict[str, list[str]] = {}
@@ -492,11 +590,14 @@ def admin_delete_subject_file(
     require_admin(user)
     docs_root = _docs_dir().resolve()
     subj_dir = (docs_root / name).resolve()
+    if not subj_dir.is_relative_to(docs_root) or subj_dir == docs_root:
+        raise HTTPException(status_code=404, detail="Subject not found")
     target = (subj_dir / sub_path.lstrip("/")).resolve()
-    if not str(target).startswith(str(subj_dir)) or not target.is_file():
+    if not target.is_relative_to(subj_dir) or target == subj_dir or not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
 
     rel_to_docs = target.relative_to(docs_root).as_posix()
+    rel_to_subj = target.relative_to(subj_dir).as_posix()
     file_name = target.name
     target.unlink()
     try:
@@ -504,9 +605,26 @@ def admin_delete_subject_file(
     except Exception:
         pass
     try:
-        from klyra.storage import vector_store
+        from klyra.tools import vector_store
+        from klyra.utils import fs
 
-        vector_store.delete_by_source(name, file_name)
+        candidate_keys = {
+            f"docs/{rel_to_docs}",
+            rel_to_docs,
+            rel_to_subj,
+            file_name,
+        }
+        for col_fn in (
+            vector_store.parsed_collection_name,
+            vector_store.syllabus_collection_name,
+            vector_store.pyq_collection_name,
+            vector_store.images_collection_name,
+        ):
+            col_name = col_fn(name)
+            for key_cand in candidate_keys:
+                vector_store.delete_by_metadata(col_name, {"source_file": key_cand})
+        for key_cand in candidate_keys:
+            fs.remove_from_manifest(name, key_cand)
     except Exception:
         pass
     return {"status": "deleted", "path": rel_to_docs}
@@ -525,7 +643,7 @@ def admin_get_subject_skill(
     require_admin(user)
     docs_root = _docs_dir().resolve()
     subj_dir = (docs_root / name).resolve()
-    if not str(subj_dir).startswith(str(docs_root)) or not subj_dir.is_dir():
+    if not subj_dir.is_relative_to(docs_root) or subj_dir == docs_root or not subj_dir.is_dir():
         raise HTTPException(status_code=404, detail="Subject not found")
 
     skill_path = subj_dir / "skill.md"
@@ -553,7 +671,7 @@ def admin_put_subject_skill(
     require_admin(user)
     docs_root = _docs_dir().resolve()
     subj_dir = (docs_root / name).resolve()
-    if not str(subj_dir).startswith(str(docs_root)) or not subj_dir.is_dir():
+    if not subj_dir.is_relative_to(docs_root) or subj_dir == docs_root or not subj_dir.is_dir():
         raise HTTPException(status_code=404, detail="Subject not found")
 
     skill_path = subj_dir / "skill.md"
@@ -580,19 +698,19 @@ def admin_config(user: UserRecord = Depends(get_current_user)):
     require_admin(user)
     return {
         "storage": {
-            "database": os.environ.get("DATABASE_URL", ""),
+            "database": _mask_url_password(os.environ.get("DATABASE_URL", "")),
             "jobs_db": os.environ.get("KLYRA_JOBS_DB", ".klyra_jobs.sqlite3"),
             "klyra_db": os.environ.get("KLYRA_DB", ".db/klyra.db"),
         },
         "auth": {
-            "session_secret": os.environ.get("KLYRA_SESSION_SECRET", ""),
-            "api_key": os.environ.get("KLYRA_API_KEY", ""),
+            "session_secret": _mask(os.environ.get("KLYRA_SESSION_SECRET", "")),
+            "api_key": _mask(os.environ.get("KLYRA_API_KEY", "")),
             "google_client_id": os.environ.get("GOOGLE_CLIENT_ID", ""),
-            "google_client_secret": os.environ.get("GOOGLE_CLIENT_SECRET", ""),
+            "google_client_secret": _mask(os.environ.get("GOOGLE_CLIENT_SECRET", "")),
             "oauth_auto_provision": os.environ.get("KLYRA_OAUTH_AUTO_PROVISION", "1"),
         },
         "llm": {
-            "gemini_api_key": os.environ.get("GEMINI_API_KEY", ""),
+            "gemini_api_key": _mask(os.environ.get("GEMINI_API_KEY", "")),
             "model": resolve_model_name(
                 "KLYRA_MODEL",
                 "KLYRA_LLM_MODEL",
@@ -627,10 +745,10 @@ def admin_config(user: UserRecord = Depends(get_current_user)):
         },
         "infra": {
             "qdrant_url": os.environ.get("QDRANT_URL", "http://localhost:6333"),
-            "celery_broker": os.environ.get(
-                "CELERY_BROKER_URL", "redis://localhost:6379/0"
+            "celery_broker": _mask_url_password(
+                os.environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0")
             ),
-            "redis_key": os.environ.get("REDIS_PASSWORD", ""),
+            "redis_key": _mask(os.environ.get("REDIS_PASSWORD", "")),
         },
     }
 
@@ -646,18 +764,34 @@ def update_admin_config(
     require_admin(user)
     import dotenv
 
+    disallowed = [k for k in req.settings if k not in ALLOWED_CONFIG_KEYS]
+    if disallowed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Disallowed configuration key(s): {', '.join(sorted(disallowed))}",
+        )
+
     env_path = Path(os.environ.get("KLYRA_ENV_FILE", Path.cwd() / ".env"))
     if not env_path.exists():
         env_path.touch()
 
     for key, value in req.settings.items():
-        if value is not None:
-            os.environ[key] = value
-            dotenv.set_key(str(env_path), key, value)
-            if key == "KLYRA_MODEL":
-                os.environ["KLYRA_LLM_MODEL"] = value
-            elif key == "KLYRA_LLM_MODEL":
-                os.environ["KLYRA_MODEL"] = value
+        if value is None:
+            continue
+        if key in _SECRET_CONFIG_KEYS and _is_masked_placeholder(
+            value, os.environ.get(key, ""), is_url=False
+        ):
+            continue
+        if key in _URL_CONFIG_KEYS and _is_masked_placeholder(
+            value, os.environ.get(key, ""), is_url=True
+        ):
+            continue
+        os.environ[key] = value
+        dotenv.set_key(str(env_path), key, value)
+        if key == "KLYRA_MODEL":
+            os.environ["KLYRA_LLM_MODEL"] = value
+        elif key == "KLYRA_LLM_MODEL":
+            os.environ["KLYRA_MODEL"] = value
 
     return {"status": "ok"}
 
@@ -1190,7 +1324,8 @@ def admin_revoke_file(
     user_id: str, rel_path: str, user: UserRecord = Depends(get_current_user)
 ):
     require_admin(user)
-    record_owner = repo.get_file_owner(rel_path)
+    clean_rel = rel_path.strip().lstrip("/")
+    record_owner = repo.get_file_owner(clean_rel)
     if record_owner is None:
         raise HTTPException(
             status_code=404, detail="No ownership record for that file"
@@ -1199,5 +1334,6 @@ def admin_revoke_file(
         raise HTTPException(
             status_code=400, detail="That file is not owned by the given user"
         )
-    repo.clear_file_owner(rel_path)
-    return {"status": "revoked", "rel_path": rel_path}
+    subject = clean_rel.split("/", 1)[0] if "/" in clean_rel else ""
+    repo.reassign_file_owner(clean_rel, repo.ADMIN_ONLY_OWNER, subject=subject)
+    return {"status": "revoked", "rel_path": clean_rel}

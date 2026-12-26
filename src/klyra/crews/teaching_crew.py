@@ -98,6 +98,7 @@ class TeachingMaterialCrew:
             tasks=self.tasks,
             process=Process.sequential,
             verbose=True,
+            memory=False,
             embedder=default_embedder(),
         )
 
