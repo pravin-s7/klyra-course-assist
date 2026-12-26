@@ -77,9 +77,11 @@ def init_db() -> None:
 
     # Run idempotent schema migrations for pre-existing tables
     db_url = os.environ.get("DATABASE_URL", "")
-    is_postgres = db_url.startswith("postgres")
+    is_postgres = db_url.startswith("postgres") or bind.dialect.name == "postgresql"
 
-    from sqlalchemy import text
+    from sqlalchemy import inspect, text
+    from klyra.storage.models import ChatSessionHistoryRecord
+    from klyra.storage.session_summary import compute_session_summary, to_json_native
 
     with Session() as session:
         # Full Name and Email
@@ -94,6 +96,21 @@ def init_db() -> None:
         for table in ["users", "chat_sessions", "file_ownership"]:
             try:
                 session.execute(text(f"ALTER TABLE {table} ADD COLUMN modified_at VARCHAR;"))
+                session.commit()
+            except Exception:
+                session.rollback()
+
+        # Precomputed session summary columns on chat_sessions
+        for col_name, col_def in [
+            ("message_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("attachment_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("file_link_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("preview", "TEXT NOT NULL DEFAULT ''"),
+        ]:
+            try:
+                session.execute(
+                    text(f"ALTER TABLE chat_sessions ADD COLUMN {col_name} {col_def};")
+                )
                 session.commit()
             except Exception:
                 session.rollback()
@@ -115,6 +132,64 @@ def init_db() -> None:
                 session.commit()
             except Exception:
                 session.rollback()
+            try:
+                session.execute(text("ALTER TABLE chat_session_histories ALTER COLUMN ui_history_json TYPE JSONB USING ui_history_json::JSONB;"))
+                session.commit()
+            except Exception:
+                session.rollback()
+            try:
+                session.execute(text("ALTER TABLE chat_session_histories ALTER COLUMN gemini_history_json TYPE JSONB USING gemini_history_json::JSONB;"))
+                session.commit()
+            except Exception:
+                session.rollback()
+
+        # Backfill legacy chat_sessions history blobs into chat_session_histories
+        # and populate summary columns idempotently without dropping legacy columns.
+        inspector = inspect(bind)
+        existing_cols = {c["name"] for c in inspector.get_columns("chat_sessions")}
+        if "ui_history_json" in existing_cols and "gemini_history_json" in existing_cols:
+            rows = session.execute(
+                text(
+                    """
+                    SELECT s.session_id, s.ui_history_json, s.gemini_history_json
+                    FROM chat_sessions s
+                    LEFT JOIN chat_session_histories h ON h.session_id = s.session_id
+                    WHERE h.session_id IS NULL
+                    """
+                )
+            ).fetchall()
+            if rows:
+                for sid, raw_ui, raw_gem in rows:
+                    ui_val = to_json_native(raw_ui, [])
+                    gem_val = to_json_native(raw_gem, {})
+                    summary = compute_session_summary(ui_val, gem_val)
+                    session.add(
+                        ChatSessionHistoryRecord(
+                            session_id=sid,
+                            ui_history_json=ui_val,
+                            gemini_history_json=gem_val,
+                        )
+                    )
+                    session.execute(
+                        text(
+                            """
+                            UPDATE chat_sessions
+                            SET message_count = :message_count,
+                                attachment_count = :attachment_count,
+                                file_link_count = :file_link_count,
+                                preview = :preview
+                            WHERE session_id = :session_id
+                            """
+                        ),
+                        {
+                            "session_id": sid,
+                            "message_count": summary["message_count"],
+                            "attachment_count": summary["attachment_count"],
+                            "file_link_count": summary["file_link_count"],
+                            "preview": summary["preview"],
+                        },
+                    )
+                session.commit()
 
 
 @contextmanager

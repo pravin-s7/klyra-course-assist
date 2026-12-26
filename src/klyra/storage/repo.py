@@ -10,9 +10,16 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import func
+from sqlalchemy.orm import joinedload
 
 from klyra.storage.db import get_session_factory
-from klyra.storage.models import ChatSessionRecord, FileOwnershipRecord, UserRecord
+from klyra.storage.models import (
+    ChatSessionHistoryRecord,
+    ChatSessionRecord,
+    FileOwnershipRecord,
+    UserRecord,
+)
+from klyra.storage.session_summary import compute_session_summary, to_json_native
 
 
 def _now() -> str:
@@ -20,14 +27,7 @@ def _now() -> str:
 
 
 def _to_json_native(value, default):
-    if value is None:
-        return default
-    if isinstance(value, str):
-        try:
-            return json.loads(value)
-        except Exception:
-            return default
-    return json.loads(json.dumps(value, default=str))
+    return to_json_native(value, default)
 
 
 # ── Users ──────────────────────────────────────────────────────────
@@ -133,22 +133,79 @@ def user_courses(user: UserRecord) -> list[str]:
 
 # ── Chat sessions ──────────────────────────────────────────────────
 
+def _apply_session_order(query, order_by: str):
+    if order_by == "recent":
+        return query.order_by(
+            func.coalesce(
+                func.nullif(ChatSessionRecord.modified_at, ""),
+                ChatSessionRecord.created_at,
+            ).desc()
+        )
+    return query.order_by(
+        ChatSessionRecord.pinned.desc(),
+        ChatSessionRecord.created_at.desc(),
+    )
+
+
+def _attach_legacy_fallback_if_missing(record: ChatSessionRecord | None) -> None:
+    if record is not None and record.history is None:
+        record._fallback_ui_history_json = record.legacy_ui_history_json
+        record._fallback_gemini_history_json = record.legacy_gemini_history_json
+
+
 def get_chat_session(session_id: str) -> ChatSessionRecord | None:
     with get_session_factory() as session:
-        return (
+        record = (
             session.query(ChatSessionRecord)
+            .options(joinedload(ChatSessionRecord.history))
             .filter(ChatSessionRecord.session_id == session_id)
             .first()
         )
+        _attach_legacy_fallback_if_missing(record)
+        return record
 
 
-def list_chat_sessions(owner_id: str | None = None) -> list[ChatSessionRecord]:
-    """owner_id=None → all sessions (admin view)."""
+def list_chat_sessions(
+    owner_id: str | None = None,
+    *,
+    order_by: str = "pinned_created",
+    limit: int | None = None,
+) -> list[ChatSessionRecord]:
+    """owner_id=None → all sessions (admin view).
+
+    Queries only compact metadata + summary columns from `chat_sessions` without
+    joining `chat_session_histories` or loading legacy JSON history blobs.
+    """
     with get_session_factory() as session:
         query = session.query(ChatSessionRecord)
         if owner_id is not None:
             query = query.filter(ChatSessionRecord.owner_id == owner_id)
+        query = _apply_session_order(query, order_by)
+        if limit is not None:
+            query = query.limit(limit)
         return query.all()
+
+
+def list_chat_sessions_with_history(
+    owner_id: str | None = None,
+    *,
+    order_by: str = "recent",
+    limit: int | None = None,
+) -> list[ChatSessionRecord]:
+    """List sessions with their paired `chat_session_histories` rows loaded."""
+    with get_session_factory() as session:
+        query = session.query(ChatSessionRecord).options(
+            joinedload(ChatSessionRecord.history)
+        )
+        if owner_id is not None:
+            query = query.filter(ChatSessionRecord.owner_id == owner_id)
+        query = _apply_session_order(query, order_by)
+        if limit is not None:
+            query = query.limit(limit)
+        records = query.all()
+        for record in records:
+            _attach_legacy_fallback_if_missing(record)
+        return records
 
 
 def save_chat_session(
@@ -166,6 +223,11 @@ def save_chat_session(
     is preserved for existing records (only set_chat_session_pinned changes
     it), so periodic auto-saves can't accidentally unpin a chat.
     """
+    ui_native = _to_json_native(ui_history, [])
+    gemini_native = _to_json_native(gemini_history, {})
+    summary = compute_session_summary(ui_native, gemini_native)
+    now = _now()
+
     with get_session_factory() as session:
         record = (
             session.query(ChatSessionRecord)
@@ -178,16 +240,38 @@ def save_chat_session(
                 owner_id=owner_id,
                 title=title or "New Chat",
                 pinned=False,
-                created_at=_now(),
+                created_at=now,
+                legacy_ui_history_json=[],
+                legacy_gemini_history_json={},
             )
+            session.add(record)
         else:
             record.owner_id = owner_id
             if record.title == "New Chat" and title and title != "New Chat":
                 record.title = title
-        record.modified_at = _now()
-        record.ui_history_json = _to_json_native(ui_history, [])
-        record.gemini_history_json = _to_json_native(gemini_history, {})
-        session.add(record)
+        record.modified_at = now
+        record.message_count = summary["message_count"]
+        record.attachment_count = summary["attachment_count"]
+        record.file_link_count = summary["file_link_count"]
+        record.preview = summary["preview"]
+
+        session.flush()
+
+        history_record = (
+            session.query(ChatSessionHistoryRecord)
+            .filter(ChatSessionHistoryRecord.session_id == session_id)
+            .first()
+        )
+        if history_record is None:
+            history_record = ChatSessionHistoryRecord(
+                session_id=session_id,
+                ui_history_json=ui_native,
+                gemini_history_json=gemini_native,
+            )
+            session.add(history_record)
+        else:
+            history_record.ui_history_json = ui_native
+            history_record.gemini_history_json = gemini_native
 
 
 def rename_chat_session(session_id: str, title: str) -> bool:
@@ -225,6 +309,9 @@ def delete_chat_session(session_id: str) -> bool:
             .filter(ChatSessionRecord.session_id == session_id)
             .first()
         )
+        session.query(ChatSessionHistoryRecord).filter(
+            ChatSessionHistoryRecord.session_id == session_id
+        ).delete(synchronize_session=False)
         if record is None:
             return False
         session.delete(record)
@@ -344,4 +431,4 @@ def list_owners_by_subject(subject: str) -> list[FileOwnershipRecord]:
 
 def count_chat_sessions() -> int:
     with get_session_factory() as session:
-        return session.query(ChatSessionRecord).count()
+        return int(session.query(func.count(ChatSessionRecord.session_id)).scalar() or 0)
