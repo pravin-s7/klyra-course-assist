@@ -1049,7 +1049,10 @@ def collect_user_artifacts(
         if strict_owner_only or target_user.role != "admin"
         else None
     )
-    db_sessions = repo.list_chat_sessions(owner_id=session_owner_filter)
+    db_sessions = repo.list_chat_sessions(
+        owner_id=session_owner_filter,
+        include_ui_history=True,
+    )
     for rec in db_sessions:
         sid = rec.session_id
         title = rec.title or "Untitled Chat"

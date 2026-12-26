@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Sequence
 from datetime import datetime, timezone
 
 from sqlalchemy import func
+from sqlalchemy.orm import defer
 
 from klyra.storage.db import get_session_factory
 from klyra.storage.models import ChatSessionRecord, FileOwnershipRecord, UserRecord
@@ -142,12 +144,55 @@ def get_chat_session(session_id: str) -> ChatSessionRecord | None:
         )
 
 
-def list_chat_sessions(owner_id: str | None = None) -> list[ChatSessionRecord]:
-    """owner_id=None → all sessions (admin view)."""
+def list_chat_sessions(
+    owner_id: str | None = None,
+    include_ui_history: bool = False,
+    include_gemini_history: bool = False,
+    order_by: str | Sequence | None = None,
+    limit: int | None = None,
+) -> list[ChatSessionRecord]:
+    """List chat sessions with deferred history blobs by default.
+
+    owner_id=None → all sessions (admin view).
+    Set include_ui_history / include_gemini_history to True when callers need
+    the corresponding JSON history columns on the returned detached records.
+    """
     with get_session_factory() as session:
         query = session.query(ChatSessionRecord)
+        options = []
+        if not include_ui_history:
+            options.append(defer(ChatSessionRecord.ui_history_json))
+        if not include_gemini_history:
+            options.append(defer(ChatSessionRecord.gemini_history_json))
+        if options:
+            query = query.options(*options)
         if owner_id is not None:
             query = query.filter(ChatSessionRecord.owner_id == owner_id)
+        if order_by is not None:
+            if isinstance(order_by, str):
+                order_presets = {
+                    "pinned_created_desc": (
+                        ChatSessionRecord.pinned.desc(),
+                        ChatSessionRecord.created_at.desc(),
+                    ),
+                    "modified_desc": (
+                        func.coalesce(
+                            ChatSessionRecord.modified_at,
+                            ChatSessionRecord.created_at,
+                        ).desc(),
+                    ),
+                    "created_desc": (ChatSessionRecord.created_at.desc(),),
+                }
+                clauses = order_presets.get(order_by)
+                if clauses is None:
+                    raise ValueError(f"Unsupported order_by preset: {order_by!r}")
+                query = query.order_by(*clauses)
+            elif isinstance(order_by, Sequence):
+                query = query.order_by(*order_by)
+            else:
+                query = query.order_by(order_by)
+        if limit is not None:
+            query = query.limit(limit)
         return query.all()
 
 
